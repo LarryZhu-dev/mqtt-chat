@@ -9,8 +9,8 @@ const stateLabels: Record<PeerSnapshot['state'],string> = {
   'IPv6 P2P Direct':'已直连（IPv6）', 'IPv4 P2P Direct':'已直连（IPv4）', 'TURN Relay':'已通过备用线路连接'
 };
 
-export function NetworkPanel({peers,users,close,retry,apply}: {
-  peers:PeerSnapshot[]; users:Map<string,OnlineUser>; close:()=>void; retry:(id:string)=>void; apply:(servers:RTCIceServer[])=>void
+export function NetworkPanel({peers,users,signalingReady,close,retry,apply}: {
+  peers:PeerSnapshot[]; users:Map<string,OnlineUser>; signalingReady:boolean|null; close:()=>void; retry:(id:string)=>void; apply:(servers:RTCIceServer[])=>void
 }) {
   const [settings,setSettings] = useState(readIce);
   const [error,setError] = useState('');
@@ -18,11 +18,14 @@ export function NetworkPanel({peers,users,close,retry,apply}: {
     <header className="flex justify-between items-center"><h2>连接诊断</h2><button aria-label="关闭" className="btn-icon" onClick={close}><X/></button></header>
     {peers.map(p=><div key={p.id} className="peer-route"><strong>{users.get(p.id)?.username || p.id}</strong><span>{stateLabels[p.state]} {p.protocol}</span>
       {p.detail && <small>{p.detail}</small>}
-      {(p.localDirectPaths || p.remoteDirectPaths) && <details><summary>已发现的直连地址类型</summary>
-        <p>本机 · {p.localDirectPaths || '浏览器尚未报告'}</p><p>对方 · {p.remoteDirectPaths || '浏览器尚未报告'}</p>
-      </details>}
+      <details><summary>直连地址类型</summary>
+        <p>本机发现 · {p.localDirectPaths || '尚未观测到本机直连地址'}</p>
+        <p>对方地址 · {p.remoteDirectPaths || '尚未确认对方的直连地址'}</p>
+      </details>
       {['Failed','Disconnected'].includes(p.state) && <button onClick={()=>retry(p.id)}>重新连接</button>}</div>)}
-    {peers.length===0 && <p>等待其他成员加入房间</p>}
+    {peers.length===0 && <p>{signalingReady
+      ? '等待其他成员加入房间。请确认两台设备打开了同一条完整邀请链接。'
+      : signalingReady === false ? '房间信令未连通，暂时无法发现其他设备。' : '正在连接房间，尚未开始发现其他设备。'}</p>}
     {users.size > 8 && <p>当前成员较多，视频通话对上行带宽和设备性能的要求较高。</p>}
     <p>直连双方可能获知彼此的网络地址。</p>
     <details><summary>高级网络设置</summary><form onSubmit={e=>{e.preventDefault();try {apply(iceServers(settings));saveIce(settings);close();}catch(err){setError((err as Error).message);}}}>

@@ -309,7 +309,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({ user, room: initialRoom, onL
         </div>
       </header>
 
-      {showNetwork && <NetworkPanel peers={peers} users={onlineUsers} close={()=>setShowNetwork(false)} retry={id=>session?.peers.retry(id)} apply={servers=>{if (session) session.peers.updateIceServers(servers); else setIceRevision(v=>v+1);}} />}
+      {showNetwork && <NetworkPanel peers={peers} users={onlineUsers} close={()=>setShowNetwork(false)} retry={id=>session?.peers.retry(id)} apply={servers=>{if (session) session.configureIceServers(servers); else setIceRevision(v=>v+1);}} />}
       {notice && <div role="alert" className="room-notice">{notice}<button className="btn-icon" aria-label="关闭提示" onClick={()=>setNotice('')}><X size={14}/></button></div>}
       {globalContextMenu && <div className="context-menu animate-fade-in" style={contextMenuPosition(globalContextMenu)}><button onClick={() => setMessages([])} className="context-menu-item"><Trash2 size={16} /> 清空屏幕 (F8)</button></div>}
       

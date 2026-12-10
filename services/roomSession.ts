@@ -7,6 +7,7 @@ import { MqttService } from './mqttService';
 import { RoomVote, type ActiveVote } from './roomVote';
 import { brokerAddress } from './roomLinks';
 import { iceServers, readIce } from './iceSettings';
+import { hasTurn, SiteRelay } from './siteRelay';
 
 interface RoomEvents {
   connected(connected: boolean): void;
@@ -30,6 +31,8 @@ export class RoomSession {
   readonly media: MediaService;
   readonly chat: ChatDelivery;
   readonly vote: RoomVote;
+  private userIce = iceServers(readIce());
+  private readonly siteRelay: SiteRelay;
   private readonly mqtt: MqttService;
   private readonly sessionId = crypto.randomUUID();
   private readonly joinedAt = Date.now();
@@ -52,7 +55,7 @@ export class RoomSession {
     this.mqtt = new MqttService(user.clientId, room.customBroker);
     this.mqtt.configureRoom(room.id, room.secret);
     this.peers = new PeerManager({
-      roomId:room.id, localId:user.clientId, sessionId:this.sessionId, secret:room.secret, iceServers:iceServers(readIce()),
+      roomId:room.id, localId:user.clientId, sessionId:this.sessionId, secret:room.secret, iceServers:this.userIce,
       sendSignal:(id,wire) => this.mqtt.sendSignal(id,wire),
       onOpen: id => {
         this.chat.opened(id); this.media.onOpen(id);
@@ -72,6 +75,7 @@ export class RoomSession {
       },
       onPeers:events.peers
     });
+    this.siteRelay = new SiteRelay(servers => this.peers.updateIceServers([...this.userIce,...servers], false));
     this.media = new MediaService(user.clientId,this.peers);
     this.files = new FileTransferService({localId:user.clientId,
       roomId:[room.customBroker ? brokerAddress(room.customBroker) : 'default',room.id,room.secret?.slice(-12) ?? 'public'].join('/'),
@@ -114,6 +118,7 @@ export class RoomSession {
     return {type,user:this.user,roomId:this.room.id,sessionId:this.sessionId,joinedAt:this.joinedAt};
   }
   async start() {
+    if (!hasTurn(this.userIce)) this.siteRelay.start();
     const will = await this.mqtt.makeWill(this.payload('signal-offline'));
     if (this.disposed) return;
     this.mqtt.connect(() => this.report(this.subscribe(this.connectionGeneration)),will);
@@ -185,6 +190,14 @@ export class RoomSession {
 
   get targets() { return [...this.users.keys()].filter(id => id !== this.user.clientId); }
 
+  configureIceServers(servers: RTCIceServer[]) {
+    const manualRelay = hasTurn(servers);
+    this.peers.updateIceServers(manualRelay ? servers : [...servers,...this.siteRelay.servers]);
+    this.userIce = servers;
+    if (manualRelay) this.siteRelay.stop();
+    else this.siteRelay.start();
+  }
+
   sendMessage(message: ChatMessage, image?: File) {
     const targets = this.targets.length ? this.targets : this.lastAudience;
     if (!this.chat.enqueue(message,targets)) {
@@ -197,6 +210,7 @@ export class RoomSession {
   }
   dispose() {
     this.disposed=true;
+    this.siteRelay.stop();
     clearInterval(this.heartbeat); clearInterval(this.maintenance); clearTimeout(this.retrySubscription);
     this.media.dispose(); this.files.dispose(); this.peers.close();
     this.pendingImages.clear();

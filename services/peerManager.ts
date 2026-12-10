@@ -11,6 +11,8 @@ export interface PeerSnapshot {
   protocol: string;
   open: boolean;
   detail: string;
+  localDirectPaths?: string;
+  remoteDirectPaths?: string;
 }
 export interface PeerManagerOptions {
   roomId: string;
@@ -79,6 +81,25 @@ function family(address: unknown) {
   return 0;
 }
 
+const directCandidateTypes: Readonly<Record<string, string>> = {
+  host: '设备接口', srflx: 'STUN 映射', prflx: '连通检查发现的地址'
+};
+
+// Report only categories actually present in ICE stats, never addresses or ports.
+export function observedDirectPaths(stats: RTCStatsReport) {
+  const local = new Set<string>(), remote = new Set<string>();
+  stats.forEach(candidate => {
+    if (candidate.type !== 'local-candidate' && candidate.type !== 'remote-candidate') return;
+    const kind = directCandidateTypes[candidate.candidateType];
+    if (!kind) return;
+    const version = family(candidate.address ?? candidate.ip);
+    const protocol = String(candidate.protocol ?? '').toUpperCase();
+    const label = [version ? 'IPv' + version : '', protocol, kind].filter(Boolean).join(' ');
+    (candidate.type === 'local-candidate' ? local : remote).add(label);
+  });
+  return {localDirectPaths:[...local].sort().join('、'), remoteDirectPaths:[...remote].sort().join('、')};
+}
+
 /** Only a transport-selected pair (or Firefox's explicit selected flag) identifies the active route. */
 export function selectedRoute(stats: RTCStatsReport): Pick<PeerSnapshot, 'state' | 'protocol' | 'detail'> {
   let selectedPair: any;
@@ -103,7 +124,10 @@ export function selectedRoute(stats: RTCStatsReport): Pick<PeerSnapshot, 'state'
     const localFamily = family(local.address ?? local.ip);
     const remoteFamily = family(remote.address ?? remote.ip);
     if (localFamily && localFamily === remoteFamily) {
-      return { state: localFamily === 6 ? 'IPv6 P2P Direct' : 'IPv4 P2P Direct', protocol, detail: '' };
+      const types = [local.candidateType,remote.candidateType];
+      const detail = types.includes('srflx') ? '选中的直连路径使用了 STUN 映射' :
+        types.includes('prflx') ? '选中的直连路径使用了连通检查发现的地址' : '双方使用设备接口地址直连';
+      return { state: localFamily === 6 ? 'IPv6 P2P Direct' : 'IPv4 P2P Direct', protocol, detail };
     }
     return { state: 'Connected', protocol, detail: '已直连，浏览器未报告明确的 IP 版本' };
   }
@@ -164,7 +188,7 @@ export class PeerManager {
   private status(p: Peer, state: PeerState, detail = '', protocol = '') {
     if (!this.current(p)) return;
     if (p.snapshot.state === state && p.snapshot.detail === detail && p.snapshot.protocol === protocol && p.snapshot.open === p.open) return;
-    p.snapshot = { id: p.id, open: p.open, state, detail, protocol };
+    p.snapshot = { ...p.snapshot, open: p.open, state, detail, protocol };
     this.changed();
   }
   private enqueue(p: Peer, operation: () => Promise<void>) {
@@ -481,10 +505,17 @@ export class PeerManager {
   }
 
   private async stats(p: Peer) {
-    if (p.readingStats || !p.open) return;
+    if (p.readingStats) return;
     p.readingStats = true;
     try {
-      const route = selectedRoute(await p.pc.getStats());
+      const stats = await p.pc.getStats();
+      if (!this.current(p)) return;
+      const paths = observedDirectPaths(stats);
+      if (paths.localDirectPaths !== p.snapshot.localDirectPaths || paths.remoteDirectPaths !== p.snapshot.remoteDirectPaths) {
+        p.snapshot = {...p.snapshot,...paths};
+        this.changed();
+      }
+      const route = selectedRoute(stats);
       if (p.open) this.status(p, route.state, route.detail, route.protocol);
     } catch {
       if (p.open) this.status(p, 'Connected', '浏览器无法读取候选路径统计');
@@ -496,8 +527,9 @@ export class PeerManager {
     for (const [key, entry] of this.departed) if (entry.until < now) this.departed.delete(key);
     for (const p of this.peers.values()) {
       for (const [key, until] of p.seen) if (until <= now) p.seen.delete(key);
-      if (p.open) void this.stats(p);
-      else if (p.deadline <= now) this.recover(p);
+      if (p.open || (Number.isFinite(p.deadline) && (p.pc.localDescription || p.pc.remoteDescription))) void this.stats(p);
+      if (p.open) continue;
+      if (p.deadline <= now) this.recover(p);
       else if (!p.ready && Number.isFinite(p.deadline)) this.handshake(p);
     }
   }
@@ -589,6 +621,12 @@ export class PeerManager {
     if (p && !p.open) {
       p.attempts = 0;
       this.recover(p, true);
+    }
+  }
+
+  retryAfterNetworkChange() {
+    for (const p of [...this.peers.values()]) {
+      if (!p.open && (p.snapshot.state === 'Disconnected' || p.snapshot.state === 'Failed')) this.retry(p.id);
     }
   }
   getConnection(id: string) { return this.peers.get(id)?.pc; }

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import type { TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { selectedRoute, PeerManager, type PeerSnapshot } from '../services/peerManager.ts';
+import { observedDirectPaths, selectedRoute, PeerManager, type PeerSnapshot } from '../services/peerManager.ts';
 
 function stats(...rows: any[]): RTCStatsReport {
   return new Map(rows.map(r => [r.id, r])) as unknown as RTCStatsReport;
@@ -12,11 +12,24 @@ test('route reads the selected pair only, redacts addresses, and never labels re
   const local = { id: 'l', candidateType: 'host', address: '2001:db8::1', protocol: 'udp' };
   const remote = { id: 'r', candidateType: 'srflx', address: '2001:db8::2' };
   const route = (...parts: any[]) => selectedRoute(stats(...parts));
-  assert.deepEqual(route(transport,pair,local,remote), { state: 'IPv6 P2P Direct', protocol: 'UDP', detail: '' });
+  assert.deepEqual(route(transport,pair,local,remote), { state: 'IPv6 P2P Direct', protocol: 'UDP', detail: '选中的直连路径使用了 STUN 映射' });
   assert.equal(route(transport,pair,local,{ ...remote, candidateType: 'relay' }).state, 'TURN Relay');
   assert.equal(route({ ...pair, selected: true },{ ...local, address: '192.0.2.1' },{ ...remote, address: '192.0.2.2' }).state, 'IPv4 P2P Direct');
   assert.equal(route({ ...pair, nominated: true, state: 'succeeded' },local,remote).state, 'Connected');
   assert.equal(route(transport,pair,{...local,address:'abc.local'}, {...remote,address:''}).state, 'Connected');
+});
+
+test('candidate diagnostics distinguish observed paths from selected paths without exposing addresses', () => {
+  const report = stats(
+    {id:'1',type:'local-candidate',candidateType:'host',address:'node.local',protocol:'udp'},
+    {id:'2',type:'local-candidate',candidateType:'host',address:'2001:db8::1',protocol:'tcp'},
+    {id:'3',type:'remote-candidate',candidateType:'srflx',address:'198.51.100.4',protocol:'udp'},
+    {id:'4',type:'remote-candidate',candidateType:'relay',address:'198.51.100.7',protocol:'udp'}
+  );
+  assert.deepEqual(observedDirectPaths(report),{
+    localDirectPaths:'IPv6 TCP 设备接口、UDP 设备接口',remoteDirectPaths:'IPv4 UDP STUN 映射'
+  });
+  assert.equal(selectedRoute(report).state,'Connected');
 });
 
 class FakeConnection {
@@ -65,7 +78,7 @@ function timedPeer(t: TestContext, local: 'a' | 'b') {
   manager.observePeer(remote,remote);
   t.after(() => manager.close());
   const pc = manager.getConnection(remote) as unknown as FakeConnection;
-  return {pc,wires,snapshot:()=>peer,
+  return {pc,wires,manager,snapshot:()=>peer,
     advance(ms: number) { now += ms; tick(); },
     async receive(type: string, payload: object) {
       await manager.receiveSignal({protocolVersion:1,roomId:'room',fromClientId:remote,toClientId:local,
@@ -95,6 +108,22 @@ test('each advancing stage gets time to finish even when total negotiation outla
   assert.equal(wires.filter(w=>w.type==='offer').length,1);
   pc.channel.readyState='open'; pc.channel.onopen!();
   assert.equal(snapshot().open,true);
+});
+
+test('network availability retries a failed path and leaves ongoing or working connections alone', async t => {
+  const {manager,pc,advance,receive,snapshot} = timedPeer(t,'a');
+  manager.retryAfterNetworkChange();
+  assert.equal(pc.closed,false);
+  for (let i=0;i<4;i++) advance(26_000);
+  assert.equal(snapshot().state,'Failed');
+  manager.retryAfterNetworkChange();
+  assert.equal(snapshot().state,'Connecting');
+  await receive('status',{state:'ready'});
+  pc.channel.readyState='open'; pc.channel.onopen!();
+  manager.retryAfterNetworkChange();
+  assert.equal(snapshot().open,true);
+  assert.equal(pc.closed,false);
+  assert.equal(pc.restarts,0);
 });
 
 test('repeated readiness cannot defer the watchdog; an unanswered offer is resent without losing late answers', async t => {

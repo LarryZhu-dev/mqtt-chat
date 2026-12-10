@@ -1,6 +1,19 @@
 import mqtt from 'mqtt';
 import {test,expect,openRoom,chatContext} from './fixture';
 import {createInviteSecret} from '../../services/signalingService';
+import type {Page} from '@playwright/test';
+
+async function checkPeer(page:Page, name?:string) {
+  await page.getByTitle('连接诊断').click();
+  const dialog=page.getByRole('dialog',{name:'连接诊断'});
+  if (name) {
+    const route=dialog.locator('.peer-route').filter({has:page.getByText(name,{exact:true})});
+    await expect(route).toContainText(/Direct|Relay|Connected/,{timeout:30000});
+  } else {
+    await expect(dialog.getByText('等待其他成员加入房间')).toBeVisible();
+  }
+  await dialog.getByRole('button',{name:'关闭'}).click();
+}
 
 test.afterEach(async ({browser})=>{ await Promise.all(browser.contexts().map(context=>context.close())); });
 
@@ -30,15 +43,15 @@ test('private chat uses directed encrypted MQTT signaling and DataChannel receip
     await expect(a.locator('.message-mentioned .reply-context')).toContainText(msg);
     await a.getByTitle('连接诊断').click();
     const diagnostics = a.getByRole('dialog',{name:'连接诊断'});
-    await expect(diagnostics).toContainText('1 条 P2P 连接');
+    await expect(diagnostics.locator('.peer-route')).toHaveCount(1);
     await expect(diagnostics.locator('.peer-route')).toContainText(/UDP|TCP/i,{timeout:15000});
     console.log('Selected peer route:',await diagnostics.locator('.peer-route').innerText());
     await diagnostics.getByLabel('关闭',{exact:true}).click();
     const wrong=await openRoom(browser,id,'Other',createInviteSecret());
     await expect(wrong.getByRole('alert')).toContainText('密钥不匹配');
-    await expect(wrong.getByTitle('连接诊断')).toContainText('P2P 0');
+    await checkPeer(wrong);
     await b.getByTitle('退出房间').click();
-    await expect(a.getByTitle('连接诊断')).toContainText('P2P 0');
+    await checkPeer(a);
     const signals=packets.filter(p=>p.topic.includes('/signal/'));
     expect(signals.length).toBeGreaterThan(2);
     expect(signals.every(p=>!p.retain)).toBe(true);
@@ -54,7 +67,7 @@ test('public discovery, veto and private key rotation through a room vote',async
   const id='vote'+Date.now();
   const a=await openRoom(browser,id,'Host',undefined,false);
   const b=await openRoom(browser,id,'Guest',undefined,false);
-  await expect(a.getByTitle('连接诊断')).toContainText('P2P 1',{timeout:30000});
+  await checkPeer(a,'Guest');
   const lobby=await b.context().newPage();
   await lobby.goto(process.env.MQTT_CHAT_TEST_URL!);
   await expect(lobby.locator('.room-list-item').getByRole('heading',{name:id})).toBeVisible({timeout:12000});
@@ -69,7 +82,7 @@ test('public discovery, veto and private key rotation through a room vote',async
   await b.getByRole('button',{name:'同意',exact:true}).click();
   await a.getByRole('button',{name:'同意',exact:true}).click();
   await expect(a).toHaveURL(/#key=/); await expect(b).toHaveURL(a.url());
-  await expect(a.getByTitle('连接诊断')).toContainText('P2P 1',{timeout:30000});
+  await checkPeer(a,'Guest');
   await expect(lobby.locator('.room-list-item').getByRole('heading',{name:id})).toHaveCount(0,{timeout:18000});
   await b.getByPlaceholder('发送消息...').fill('投票后仍可通信');
   await b.getByTitle('发送',{exact:true}).click();
@@ -79,7 +92,7 @@ test('public discovery, veto and private key rotation through a room vote',async
   await b.getByRole('button',{name:'同意',exact:true}).click();
   await expect(b).not.toHaveURL(/#key=/); await expect(a).toHaveURL(b.url());
   await expect(lobby.locator('.room-list-item').getByRole('heading',{name:id})).toBeVisible({timeout:15000});
-  await expect(a.getByTitle('连接诊断')).toContainText('P2P 1',{timeout:30000});
+  await checkPeer(a,'Guest');
 });
 
 
@@ -96,7 +109,7 @@ test('a new custom-broker invitee can authenticate from the lobby',async({browse
   await expect(modal.getByText(/Broker 拒绝认证|MQTT 连接失败/)).toBeVisible({timeout:18000});
   await modal.getByPlaceholder('密码',{exact:true}).fill(process.env.MQTT_CHAT_TEST_PASSWORD!);
   await modal.getByRole('button',{name:'确认并连接'}).click();
-  await expect(page.getByTitle('连接诊断')).toContainText('P2P 1',{timeout:30000});
+  await checkPeer(page,'Host');
   expect(new URL(page.url()).hash).toBe('#key='+secret);
   expect(Buffer.from(new URL(page.url()).searchParams.get('b')!,'base64').toString()).not.toMatch(/password|username/);
 });

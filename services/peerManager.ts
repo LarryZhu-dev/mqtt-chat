@@ -1,0 +1,565 @@
+import {
+  isPeerId, isRecord, isSessionId, SignalCodec, SIGNAL_TTL_MS, validSignal,
+  type Signal, type SignalType
+} from './signalingService.ts';
+
+export type PeerState = 'Connecting' | 'Connected' | 'Disconnected' | 'Failed' |
+  'IPv6 P2P Direct' | 'IPv4 P2P Direct' | 'TURN Relay';
+export interface PeerSnapshot {
+  id: string;
+  state: PeerState;
+  protocol: string;
+  open: boolean;
+  detail: string;
+}
+export interface PeerManagerOptions {
+  roomId: string;
+  localId: string;
+  sessionId: string;
+  secret?: string;
+  iceServers: RTCIceServer[];
+  sendSignal: (target: string, wire: unknown) => void;
+  onPacket?: (peer: string, packet: Record<string, any>) => void;
+  onBinary?: (peer: string, buffer: ArrayBuffer) => void;
+  onOpen?: (peer: string) => void;
+  onClose?: (peer: string) => void;
+  onTrack?: (peer: string, event: RTCTrackEvent) => void;
+  onPeers?: (peers: PeerSnapshot[]) => void;
+}
+
+interface Peer {
+  id: string;
+  session: string;
+  epoch: number;
+  awaitingGeneration: boolean;
+  connectionId: string;
+  pc: RTCPeerConnection;
+  channel?: RTCDataChannel;
+  ready: boolean;
+  open: boolean;
+  snapshot: PeerSnapshot;
+  inbound: Promise<void>;
+  outbound: Promise<void>;
+  candidates: RTCIceCandidateInit[];
+  ignoredFragments: Set<string>;
+  seen: Map<string, number>;
+  offers: Set<string>;
+  localOffer?: string;
+  makingOffer: boolean;
+  deadline: number;
+  attempts: number;
+  candidateError?: number;
+  pendingSends: number;
+  readingStats: boolean;
+}
+
+const MAX_FRAME = 64 * 1024;
+const BUFFER_LIMIT = 512 * 1024;
+const CONNECT_TIMEOUT = 25_000;
+const MAX_PEERS = 32;
+
+function family(address: unknown) {
+  if (typeof address !== 'string') return 0;
+  if (/^[\da-f:]+(?:%[\w.-]+)?$/i.test(address) && address.includes(':')) return 6;
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(address)) return 4;
+  return 0;
+}
+
+/** Only a transport-selected pair (or Firefox's explicit selected flag) identifies the active route. */
+export function selectedRoute(stats: RTCStatsReport): Pick<PeerSnapshot, 'state' | 'protocol' | 'detail'> {
+  let selectedPair: any;
+  let explicitlySelected: any;
+  stats.forEach(report => {
+    if (report.type === 'transport' && report.selectedCandidatePairId) {
+      const pair = stats.get(report.selectedCandidatePairId);
+      if (pair?.type === 'candidate-pair') selectedPair = pair;
+    }
+    if (report.type === 'candidate-pair' && report.selected === true) explicitlySelected = report;
+  });
+  const pair = selectedPair ?? explicitlySelected;
+  const local = pair && stats.get(pair.localCandidateId);
+  const remote = pair && stats.get(pair.remoteCandidateId);
+  const protocol = String(local?.protocol || remote?.protocol || '').toUpperCase();
+  if (local?.candidateType === 'relay' || remote?.candidateType === 'relay') {
+    const relay = local?.relayProtocol || remote?.relayProtocol;
+    return { state: 'TURN Relay', protocol, detail: relay ? 'TURN ' + String(relay).toUpperCase() : '通过 TURN 转发' };
+  }
+  const direct = (candidate: any) => ['host', 'srflx', 'prflx'].includes(candidate?.candidateType);
+  if (direct(local) && direct(remote)) {
+    const localFamily = family(local.address ?? local.ip);
+    const remoteFamily = family(remote.address ?? remote.ip);
+    if (localFamily && localFamily === remoteFamily) {
+      return { state: localFamily === 6 ? 'IPv6 P2P Direct' : 'IPv4 P2P Direct', protocol, detail: '' };
+    }
+    return { state: 'Connected', protocol, detail: '已直连，浏览器未报告明确的 IP 版本' };
+  }
+  return { state: 'Connected', protocol, detail: '数据通道已连接，候选路径统计不可用' };
+}
+
+function fragments(sdp?: string) {
+  return new Set(Array.from((sdp || '').matchAll(/^a=ice-ufrag:([^\r\n]+)/gm), match => match[1]));
+}
+
+function waitForBuffer(channel: RTCDataChannel): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const finish = (error?: Error) => {
+      clearTimeout(timer);
+      channel.removeEventListener('bufferedamountlow', ready);
+      channel.removeEventListener('close', closed);
+      channel.removeEventListener('error', closed);
+      error ? reject(error) : resolve();
+    };
+    const ready = () => finish();
+    const closed = () => finish(new Error('数据通道已关闭'));
+    const timer = setTimeout(() => finish(new Error('等待数据通道可写时超时')), 15_000);
+    channel.addEventListener('bufferedamountlow', ready);
+    channel.addEventListener('close', closed);
+    channel.addEventListener('error', closed);
+    if (channel.readyState !== 'open') closed();
+    else if (channel.bufferedAmount <= channel.bufferedAmountLowThreshold) ready();
+  });
+}
+
+export class PeerManager {
+  private options: PeerManagerOptions;
+  private codec: SignalCodec;
+  private peers = new Map<string, Peer>();
+  private creationFailures = new Map<string, string>();
+  private retired = new Map<string, number>();
+  private departed = new Map<string, { epoch: number; until: number }>();
+  private timer: ReturnType<typeof setInterval>;
+  private closed = false;
+  private decoding = 0;
+  constructor(options: PeerManagerOptions) {
+    this.options = options;
+    this.codec = new SignalCodec(options.roomId, options.secret);
+    this.timer = setInterval(() => this.tick(), 3000);
+  }
+  private current(p: Peer) { return !this.closed && this.peers.get(p.id) === p; }
+  private leader(id: string) { return this.options.localId < id; }
+  private prefix(id: string, session: string) {
+    return (this.leader(id) ? [this.options.sessionId, session] : [session, this.options.sessionId]).join('.') + '.';
+  }
+  private changed() {
+    const snapshots = [...this.peers.values()].map(p => ({ ...p.snapshot }));
+    for (const id of this.creationFailures.keys()) snapshots.push({
+      id, state: 'Failed', protocol: '', open: false, detail: '浏览器无法创建连接，请检查 WebRTC 支持和 STUN/TURN 地址、端口及凭据'
+    });
+    this.options.onPeers?.(snapshots);
+  }
+  private status(p: Peer, state: PeerState, detail = '', protocol = '') {
+    if (!this.current(p)) return;
+    if (p.snapshot.state === state && p.snapshot.detail === detail && p.snapshot.protocol === protocol && p.snapshot.open === p.open) return;
+    p.snapshot = { id: p.id, open: p.open, state, detail, protocol };
+    this.changed();
+  }
+  private enqueue(p: Peer, operation: () => Promise<void>) {
+    p.inbound = p.inbound.then(async () => {
+      if (this.current(p)) await operation();
+    }).catch(() => {
+      if (this.current(p) && !p.open) this.status(p, 'Connecting', '信令协商未完成，等待重新协商');
+    });
+    return p.inbound;
+  }
+  private emit(p: Peer, type: SignalType, payload: Signal['payload']) {
+    const now = Date.now();
+    const signal: Signal = {
+      protocolVersion: 1, roomId: this.options.roomId, fromClientId: this.options.localId,
+      toClientId: p.id, sessionId: this.options.sessionId, toSessionId: p.session,
+      connectionId: p.connectionId, messageId: crypto.randomUUID(), timestamp: now,
+      expiresAt: now + SIGNAL_TTL_MS, type, payload
+    };
+    p.outbound = p.outbound.then(async () => {
+      const wire = await this.codec.seal(signal);
+      if ((type === 'leave' || this.current(p)) && signal.expiresAt > Date.now()) this.options.sendSignal(p.id, wire);
+    }).catch(() => {
+      if (this.current(p) && !p.open) this.status(p, 'Connecting', '信令暂时无法发送');
+    });
+  }
+
+  observePeer(id: string, session: string) {
+    if (this.closed || id === this.options.localId || !isPeerId(id) || !isSessionId(session)) return;
+    let p = this.peers.get(id);
+    if (p?.session === session || this.creationFailures.get(id) === session || this.retired.has(id + '.' + session)) return;
+    this.creationFailures.delete(id);
+    if (p) {
+      this.retired.set(id + '.' + p.session, Date.now() + SIGNAL_TTL_MS * 2);
+      this.removePeer(id, p.session);
+    }
+    if (this.peers.size + this.creationFailures.size >= MAX_PEERS) return;
+    const last = this.departed.get(id + '.' + session);
+    const epoch = last ? last.epoch + (this.leader(id) ? 1 : 0) : 0;
+    p = this.create(id, session, epoch, 0);
+    if (!p) return;
+    p.awaitingGeneration = !!last && !this.leader(id);
+    this.emit(p, 'status', { state: p.awaitingGeneration ? 'reset' : 'hello' });
+  }
+
+  private create(id: string, session: string, epoch: number, attempts: number): Peer | undefined {
+    let pc: RTCPeerConnection;
+    try {
+      pc = new RTCPeerConnection({ iceServers: this.options.iceServers, bundlePolicy: 'max-bundle' });
+    } catch {
+      this.creationFailures.set(id, session);
+      if (epoch > 0) {
+        // Retrying creation must still agree with the remote peer's connection generation.
+        const lastEpoch = this.leader(id) ? epoch - 1 : epoch;
+        this.departed.set(id + '.' + session, { epoch: lastEpoch, until: Date.now() + 5 * 60_000 });
+      }
+      this.changed();
+      return;
+    }
+    const p: Peer = {
+      id, session, epoch, attempts, pc, connectionId: this.prefix(id, session) + epoch,
+      snapshot: { id, state: 'Connecting', detail: '正在协商 ICE 路径', protocol: '', open: false },
+      ready: false, open: false, makingOffer: false, readingStats: false, awaitingGeneration: false,
+      inbound: Promise.resolve(), outbound: Promise.resolve(), candidates: [], ignoredFragments: new Set(),
+      seen: new Map(), offers: new Set(), deadline: Date.now() + CONNECT_TIMEOUT, pendingSends: 0
+    };
+    this.peers.set(id, p);
+    pc.onicecandidate = event => {
+      if (this.current(p) && event.candidate) this.emit(p, 'candidate', { ...event.candidate.toJSON() });
+    };
+    pc.onicecandidateerror = event => { p.candidateError = event.errorCode; };
+    pc.onnegotiationneeded = () => { void this.enqueue(p, () => this.offer(p)); };
+    pc.ondatachannel = event => {
+      if (!this.current(p) || this.leader(id) || event.channel.label !== 'room' || p.channel) {
+        event.channel.close();
+        return;
+      }
+      this.attach(p, event.channel);
+    };
+    pc.ontrack = event => { if (this.current(p)) this.options.onTrack?.(id, event); };
+    pc.oniceconnectionstatechange = pc.onconnectionstatechange = () => {
+      if (!this.current(p)) return;
+      if (pc.connectionState === 'failed' || pc.iceConnectionState === 'failed') {
+        this.markDown(p, 'Failed', this.failureDetail(p));
+        if (p.deadline === Infinity || p.deadline > Date.now() + 1500) p.deadline = Date.now() + 1500;
+      } else if (pc.connectionState === 'disconnected' || pc.iceConnectionState === 'disconnected') {
+        this.markDown(p, 'Disconnected', '网络路径中断，等待 ICE 恢复');
+        p.deadline = Math.min(p.deadline, Date.now() + 9000);
+      } else if (p.channel?.readyState === 'open' && pc.connectionState === 'connected') {
+        this.markUp(p);
+      }
+    };
+    this.changed();
+    return p;
+  }
+
+  private failureDetail(p: Peer) {
+    const error = p.candidateError ? '（ICE ' + p.candidateError + '）' : '';
+    return '未能建立可用网络路径' + error + '，请检查网络、STUN 或配置可用的 TURN';
+  }
+  private markUp(p: Peer) {
+    if (!this.current(p) || p.open) return;
+    p.open = true;
+    p.attempts = 0;
+    p.deadline = Infinity;
+    this.status(p, 'Connected', '正在读取候选路径统计');
+    this.options.onOpen?.(p.id);
+    void this.stats(p);
+  }
+  private markDown(p: Peer, state: 'Disconnected' | 'Failed', detail: string) {
+    const wasOpen = p.open;
+    p.open = false;
+    this.status(p, state, detail);
+    if (wasOpen) this.options.onClose?.(p.id);
+  }
+
+  private attach(p: Peer, channel: RTCDataChannel) {
+    p.channel = channel;
+    channel.binaryType = 'arraybuffer';
+    channel.bufferedAmountLowThreshold = BUFFER_LIMIT / 2;
+    channel.onopen = () => this.markUp(p);
+    channel.onclose = channel.onerror = () => {
+      if (!this.current(p)) return;
+      this.markDown(p, 'Disconnected', '数据通道已关闭，等待重连');
+      p.deadline = Math.min(p.deadline, Date.now() + 1500);
+    };
+    channel.onmessage = event => {
+      if (!this.current(p)) return;
+      if (event.data instanceof ArrayBuffer) {
+        if (event.data.byteLength <= MAX_FRAME) this.options.onBinary?.(p.id, event.data);
+      } else if (typeof event.data === 'string' && event.data.length <= MAX_FRAME) {
+        let packet: unknown;
+        try { packet = JSON.parse(event.data); } catch { return; }
+        if (isRecord(packet)) this.options.onPacket?.(p.id, packet);
+      }
+    };
+    if (channel.readyState === 'open') this.markUp(p);
+  }
+
+  private async offer(p: Peer) {
+    if (!p.ready || p.pc.signalingState !== 'stable') return;
+    p.makingOffer = true;
+    try {
+      await p.pc.setLocalDescription();
+      if (!this.current(p) || p.pc.localDescription?.type !== 'offer') return;
+      p.localOffer = crypto.randomUUID();
+      this.emit(p, 'offer', { sdp: p.pc.localDescription.sdp, negotiationId: p.localOffer });
+    } finally { p.makingOffer = false; }
+  }
+
+  async receiveSignal(wire: unknown) {
+    if (this.closed || this.decoding >= 128) return;
+    this.decoding++;
+    let signal: unknown;
+    try { signal = await this.codec.open(wire); }
+    finally { this.decoding--; }
+    if (!validSignal(signal, this.options.roomId, this.options.localId, this.options.sessionId)) return;
+    let p = this.peers.get(signal.fromClientId);
+    if (!p || signal.sessionId !== p.session) return;
+    if (p.connectionId !== signal.connectionId) {
+      const prefix = this.prefix(p.id, p.session);
+      if (!signal.connectionId.startsWith(prefix)) return;
+      const epoch = Number(signal.connectionId.slice(prefix.length));
+      if (!Number.isSafeInteger(epoch) || epoch < 0 || String(epoch) !== signal.connectionId.slice(prefix.length)) return;
+      if (this.leader(p.id)) {
+        // The peer may have missed a generation while its presence was offline.
+        if (epoch < p.epoch && signal.type === 'status' && ['hello', 'reset'].includes(String(signal.payload.state))) {
+          this.emit(p, 'status', { state: 'hello' });
+        }
+        return;
+      }
+      if (signal.type !== 'status' || signal.payload.state !== 'hello' || epoch <= p.epoch) return;
+      this.dispose(p);
+      p = this.create(p.id, p.session, epoch, Math.min(p.attempts + 1, 3));
+      if (!p) return;
+    }
+    if (p.awaitingGeneration) return;
+    if (p.seen.has(signal.messageId) || p.seen.size >= 4096) return;
+    p.seen.set(signal.messageId, signal.expiresAt);
+    const peer = p;
+    await this.enqueue(peer, () => this.handle(peer, signal));
+  }
+
+  private async handle(p: Peer, signal: Signal) {
+    if (signal.expiresAt <= Date.now()) return;
+    const pc = p.pc;
+    const data = signal.payload;
+    switch (signal.type) {
+      case 'leave':
+        this.retired.set(p.id + '.' + p.session, Date.now() + SIGNAL_TTL_MS * 2);
+        this.removePeer(p.id, p.session);
+        return;
+      case 'status':
+        if (data.state === 'reset') {
+          if (this.leader(p.id)) this.rebuild(p);
+          return;
+        }
+        if (data.state === 'hello') this.emit(p, 'status', { state: 'ready' });
+        if (this.leader(p.id) && !p.channel) this.attach(p, pc.createDataChannel('room', { ordered: true }));
+        if (!p.ready) {
+          p.ready = true;
+          // A local track may have raised negotiationneeded before the presence handshake.
+          if (!this.leader(p.id) && pc.getSenders().some(sender => sender.track)) await this.offer(p);
+        }
+        return;
+      case 'offer':
+      case 'answer': {
+        const id = data.negotiationId as string;
+        const sdp = data.sdp as string;
+        if (signal.type === 'offer') {
+          if (p.offers.has(id)) return;
+          p.offers.add(id);
+          if (p.offers.size > 128) p.offers.delete(p.offers.values().next().value!);
+          if (this.leader(p.id) && (p.makingOffer || pc.signalingState !== 'stable')) {
+            for (const value of fragments(sdp)) p.ignoredFragments.add(value);
+            return;
+          }
+          // setRemoteDescription(offer) performs implicit rollback for the polite peer.
+          p.localOffer = undefined;
+        } else if (p.localOffer !== id || pc.signalingState !== 'have-local-offer') return;
+        await pc.setRemoteDescription({ type: signal.type, sdp });
+        if (!this.current(p)) return;
+        p.ready = true;
+        for (const value of fragments(sdp)) p.ignoredFragments.delete(value);
+        await this.flushCandidates(p);
+        if (signal.type === 'offer') {
+          await pc.setLocalDescription();
+          if (pc.localDescription && this.current(p)) this.emit(p, 'answer', { negotiationId: id, sdp: pc.localDescription.sdp });
+        } else { p.localOffer = undefined; }
+        return;
+      }
+      case 'candidate': {
+        const candidate = data as RTCIceCandidateInit;
+        if (candidate.usernameFragment && p.ignoredFragments.has(candidate.usernameFragment)) return;
+        if (p.candidates.length < 128) p.candidates.push(candidate);
+        await this.flushCandidates(p);
+        return;
+      }
+      case 'ice-restart':
+        if (this.leader(p.id)) pc.restartIce();
+        return;
+    }
+  }
+
+  private async flushCandidates(p: Peer) {
+    const remote = p.pc.remoteDescription;
+    if (!remote) return;
+    const current = fragments(remote.sdp);
+    const pending = p.candidates.splice(0);
+    for (const candidate of pending) {
+      if (!this.current(p)) return;
+      if (candidate.usernameFragment && !current.has(candidate.usernameFragment)) {
+        if (!p.ignoredFragments.has(candidate.usernameFragment)) p.candidates.push(candidate);
+        continue;
+      }
+      try { await p.pc.addIceCandidate(candidate); } catch { /* An invalid or superseded candidate cannot invalidate its SDP. */ }
+    }
+  }
+
+  private async stats(p: Peer) {
+    if (p.readingStats || !p.open) return;
+    p.readingStats = true;
+    try {
+      const route = selectedRoute(await p.pc.getStats());
+      if (p.open) this.status(p, route.state, route.detail, route.protocol);
+    } catch {
+      if (p.open) this.status(p, 'Connected', '浏览器无法读取候选路径统计');
+    } finally { p.readingStats = false; }
+  }
+  private tick() {
+    const now = Date.now();
+    for (const [key, until] of this.retired) if (until < now) this.retired.delete(key);
+    for (const [key, entry] of this.departed) if (entry.until < now) this.departed.delete(key);
+    for (const p of this.peers.values()) {
+      for (const [key, until] of p.seen) if (until <= now) p.seen.delete(key);
+      if (p.open) void this.stats(p);
+      else if (p.deadline <= now) this.recover(p);
+    }
+  }
+  private recover(p: Peer) {
+    if (p.attempts >= 3) {
+      p.deadline = Infinity;
+      this.status(p, 'Failed', this.failureDetail(p));
+      return;
+    }
+    p.attempts++;
+    p.deadline = Date.now() + CONNECT_TIMEOUT;
+    this.status(p, 'Connecting', '正在重新协商网络路径');
+    if (!p.ready && p.epoch === 0) this.emit(p, 'status', { state: 'hello' });
+    if (p.attempts === 1 && p.ready && p.channel?.readyState !== 'closed') {
+      if (this.leader(p.id)) p.pc.restartIce();
+      else this.emit(p, 'ice-restart', {});
+    } else if (this.leader(p.id)) this.rebuild(p);
+    else this.emit(p, 'status', { state: 'reset' });
+  }
+  private rebuild(p: Peer) {
+    this.dispose(p);
+    const next = this.create(p.id, p.session, p.epoch + 1, p.attempts);
+    if (next) this.emit(next, 'status', { state: 'hello' });
+  }
+
+  updateIceServers(servers: RTCIceServer[]): void {
+    if (this.closed) throw new Error('房间已关闭');
+    const previous = new Map<RTCPeerConnection, RTCConfiguration>();
+    try {
+      if (!this.peers.size) {
+        // Validate with the browser even when all previous connection constructors failed.
+        new RTCPeerConnection({ iceServers: servers, bundlePolicy: 'max-bundle' }).close();
+      }
+      for (const { pc } of this.peers.values()) {
+        const config = pc.getConfiguration();
+        pc.setConfiguration({ ...config, iceServers: servers });
+        previous.set(pc, config);
+      }
+    } catch {
+      for (const [pc, config] of previous) pc.setConfiguration(config);
+      throw new Error('无法应用 ICE 配置，请检查 STUN/TURN 地址、端口和 TURN 凭据');
+    }
+    this.options = { ...this.options, iceServers: servers };
+    for (const p of this.peers.values()) {
+      if (!p.open) {
+        p.attempts = 0;
+        p.deadline = Date.now() + CONNECT_TIMEOUT;
+        this.status(p, 'Connecting', '正在使用新的 ICE 配置连接');
+        if (!p.ready) this.emit(p, 'status', { state: p.awaitingGeneration ? 'reset' : 'hello' });
+      }
+      p.pc.restartIce();
+    }
+    for (const id of [...this.creationFailures.keys()]) this.retry(id);
+  }
+
+  retry(id: string) {
+    const failedSession = this.creationFailures.get(id);
+    if (failedSession) {
+      this.creationFailures.delete(id);
+      this.observePeer(id, failedSession);
+      return;
+    }
+    const p = this.peers.get(id);
+    if (p && !p.open) {
+      p.attempts = 0;
+      this.recover(p);
+    }
+  }
+  getConnection(id: string) { return this.peers.get(id)?.pc; }
+  maxMessageSize(id: string) {
+    const negotiated = this.peers.get(id)?.pc.sctp?.maxMessageSize;
+    return negotiated === 0 ? MAX_FRAME : Math.min(MAX_FRAME, negotiated || 16 * 1024);
+  }
+  send(id: string, packet: object): boolean {
+    const p = this.peers.get(id);
+    const channel = p?.channel;
+    if (!p?.open || channel?.readyState !== 'open' || channel.bufferedAmount > BUFFER_LIMIT * 2) return false;
+    try {
+      const data = JSON.stringify(packet);
+      if (new TextEncoder().encode(data).byteLength > this.maxMessageSize(id)) return false;
+      channel.send(data);
+      return true;
+    } catch { return false; }
+  }
+  async sendBinary(id: string, buffer: ArrayBuffer) {
+    const p = this.peers.get(id);
+    const channel = p?.channel;
+    if (!p?.open || !channel || channel.readyState !== 'open') throw new Error('数据通道尚未连接');
+    if (buffer.byteLength > this.maxMessageSize(id)) throw new Error('数据块超出协商上限');
+    if (p.pendingSends >= 32) throw new Error('发送队列已满');
+    p.pendingSends++;
+    try {
+      while (channel.bufferedAmount > BUFFER_LIMIT) await waitForBuffer(channel);
+      if (!this.current(p) || !p.open || channel.readyState !== 'open') throw new Error('数据通道已关闭');
+      channel.send(buffer);
+    } finally { p.pendingSends--; }
+  }
+  private dispose(p: Peer) {
+    this.peers.delete(p.id);
+    if (p.open) this.options.onClose?.(p.id);
+    p.open = false;
+    const channel = p.channel;
+    if (channel) {
+      channel.onmessage = channel.onopen = channel.onclose = channel.onerror = null;
+      channel.close();
+    }
+    const pc = p.pc;
+    pc.onconnectionstatechange = pc.oniceconnectionstatechange = pc.onicecandidateerror = pc.onicecandidate = null;
+    pc.onnegotiationneeded = pc.ondatachannel = pc.ontrack = null;
+    pc.close();
+  }
+  removePeer(id: string, session?: string) {
+    const failedSession = this.creationFailures.get(id);
+    if (failedSession && (!session || failedSession === session)) {
+      this.creationFailures.delete(id);
+      this.changed();
+    }
+    const p = this.peers.get(id);
+    if (!p || (session !== undefined && session !== p.session)) return;
+    this.departed.set(id + '.' + p.session, { epoch: p.epoch, until: Date.now() + 5 * 60_000 });
+    this.dispose(p);
+    this.changed();
+  }
+  close() {
+    if (this.closed) return;
+    this.closed = true;
+    clearInterval(this.timer);
+    for (const p of this.peers.values()) {
+      this.emit(p, 'leave', {});
+      this.dispose(p);
+    }
+    this.retired.clear();
+    this.departed.clear();
+    this.creationFailures.clear();
+    this.changed();
+  }
+}

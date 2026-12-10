@@ -4,6 +4,7 @@ import {
 } from './signalingService.ts';
 import { PeerSignalClock } from './peerSignalClock.ts';
 import { addressFamily, candidateFragment, fragments, IcePathEvidence, observedDirectPaths } from './icePathEvidence.ts';
+import { additionalIceCandidates } from './sdpIceCandidates.ts';
 export { observedDirectPaths } from './icePathEvidence.ts';
 
 export type PeerState = 'Connecting' | 'Connected' | 'Disconnected' | 'Failed' |
@@ -50,7 +51,8 @@ interface Peer {
   seen: Map<string, number>;
   offers: Set<string>;
   localOffer?: string;
-  answeredOffer?: string;
+  publishedDescription?: {type:'offer'|'answer'; id:string; sdp:string; checkpointed:boolean; complete:boolean};
+  acceptedDescription?: {type:'offer'|'answer'; id:string; applied:Set<string>};
   makingOffer: boolean;
   deadline: number;
   furthestStage: Stage;
@@ -238,7 +240,7 @@ export class PeerManager {
     };
     this.peers.set(id, p);
     pc.onicecandidate = event => {
-      if (!this.current(p) || !event.candidate) return;
+      if (!this.current(p) || !event.candidate?.candidate) return;
       const {candidate, sdpMid, sdpMLineIndex, usernameFragment} = event.candidate;
       this.emit(p, 'candidate', {candidate,sdpMid,sdpMLineIndex,usernameFragment});
       p.localEvidence.observeDescription(pc.localDescription?.sdp);
@@ -265,7 +267,13 @@ export class PeerManager {
         this.markUp(p);
       } else this.progress(p);
     };
-    pc.onicegatheringstatechange = pc.onsignalingstatechange = () => this.progress(p);
+    pc.onsignalingstatechange = () => this.progress(p);
+    pc.onicegatheringstatechange = () => {
+      this.progress(p);
+      if (pc.iceGatheringState === 'complete') void this.enqueue(p, async () => {
+        if (pc.iceGatheringState === 'complete') this.publishCandidateUpdate(p,true);
+      });
+    };
     this.changed();
     return p;
   }
@@ -358,9 +366,31 @@ export class PeerManager {
       await p.pc.setLocalDescription();
       if (!this.current(p) || p.pc.localDescription?.type !== 'offer') return;
       p.localOffer = crypto.randomUUID();
-      this.emit(p, 'offer', { sdp: p.pc.localDescription.sdp, negotiationId: p.localOffer });
+      this.publishDescription(p,p.localOffer);
       this.progress(p);
     } finally { p.makingOffer = false; }
+  }
+
+  private publishDescription(p: Peer, id: string) {
+    const description = p.pc.localDescription;
+    if (!description || (description.type !== 'offer' && description.type !== 'answer')) return;
+    const previous = p.publishedDescription;
+    const checkpointed = previous?.type === description.type && previous.id === id && previous.checkpointed;
+    p.publishedDescription = {type:description.type,id,sdp:description.sdp,checkpointed,complete:p.pc.iceGatheringState === 'complete'};
+    this.emit(p,description.type,{negotiationId:id,sdp:description.sdp});
+  }
+
+  private publishCandidateUpdate(p: Peer, complete: boolean) {
+    const previous = p.publishedDescription, current = p.pc.localDescription;
+    if (p.open || !previous || previous.complete || (!complete && previous.checkpointed) ||
+        !current || current.type !== previous.type || current.sdp === previous.sdp) return;
+    // A new local offer may be in flight. Never relabel a different SDP revision with the earlier negotiation ID.
+    const origin = (sdp:string) => /^o=[^\r\n]+/m.exec(sdp)?.[0];
+    if (origin(current.sdp) !== origin(previous.sdp)) return;
+    const additions = additionalIceCandidates(previous.sdp,current.sdp);
+    if (!additions.some(c => complete || c.candidate)) return;
+    if (!complete) previous.checkpointed = true;
+    this.publishDescription(p,previous.id);
   }
 
   async receiveSignal(wire: unknown) {
@@ -447,10 +477,8 @@ export class PeerManager {
           this.emit(p, 'status', { state: 'ready' });
           const description = pc.localDescription;
           if (data.resendDescription === true && description) {
-            if (description.type === 'offer' && p.localOffer)
-              this.emit(p,'offer',{negotiationId:p.localOffer,sdp:description.sdp});
-            if (description.type === 'answer' && p.answeredOffer)
-              this.emit(p,'answer',{negotiationId:p.answeredOffer,sdp:description.sdp});
+            if (p.publishedDescription?.type === description.type)
+              this.publishDescription(p,p.publishedDescription.id);
           }
         }
         if (this.leader(p.id) && !p.channel) this.attach(p, pc.createDataChannel('room', { ordered: true }));
@@ -469,12 +497,20 @@ export class PeerManager {
       case 'answer': {
         const id = data.negotiationId as string;
         const sdp = data.sdp as string;
-        if (signal.type === 'offer') {
-          if (p.offers.has(id)) {
-            if (p.answeredOffer === id && pc.signalingState === 'stable' && pc.localDescription?.type === 'answer')
-              this.emit(p, 'answer', { negotiationId: id, sdp: pc.localDescription.sdp });
-            return;
+        if (p.acceptedDescription?.id === id && p.acceptedDescription.type === signal.type) {
+          const accepted = pc.remoteDescription;
+          if (accepted?.type === signal.type) {
+            for (const candidate of additionalIceCandidates(accepted.sdp,sdp)) {
+              if (!this.current(p)) return;
+              await this.receiveCandidate(p,candidate);
+            }
           }
+          if (signal.type === 'offer' && p.publishedDescription?.type === 'answer' && p.publishedDescription.id === id &&
+              pc.signalingState === 'stable') this.publishDescription(p,id);
+          return;
+        }
+        if (signal.type === 'offer') {
+          if (p.offers.has(id)) return;
           p.offers.add(id);
           if (p.offers.size > 128) p.offers.delete(p.offers.values().next().value!);
           if (this.leader(p.id) && (p.makingOffer || pc.signalingState !== 'stable')) {
@@ -485,13 +521,13 @@ export class PeerManager {
         } else if (p.localOffer !== id || pc.signalingState !== 'have-local-offer') return;
         await pc.setRemoteDescription({ type: signal.type, sdp });
         if (!this.current(p)) return;
+        p.acceptedDescription = {type:signal.type,id,applied:new Set()};
         p.ready = true;
         await this.flushCandidates(p);
         if (signal.type === 'offer') {
           await pc.setLocalDescription();
           if (pc.localDescription && this.current(p)) {
-            p.answeredOffer = id;
-            this.emit(p, 'answer', { negotiationId: id, sdp: pc.localDescription.sdp });
+            this.publishDescription(p,id);
           }
         } else { p.localOffer = undefined; }
         this.progress(p);
@@ -516,10 +552,14 @@ export class PeerManager {
       p.candidates.push(candidate);
       return;
     }
+    const key = JSON.stringify([generation, candidate.sdpMid ?? candidate.sdpMLineIndex, candidate.candidate]);
+    const applied = p.acceptedDescription?.applied;
+    if (applied?.has(key)) return;
     try {
       await p.pc.addIceCandidate(candidate);
     } catch { return; }
     if (!this.current(p)) return;
+    if (applied && applied.size < 512) applied.add(key);
     p.remoteEvidence.observeDescription(p.pc.remoteDescription?.sdp);
     p.remoteEvidence.observeLine(candidate.candidate,candidate.usernameFragment);
     this.publishPaths(p);
@@ -565,6 +605,10 @@ export class PeerManager {
       for (const [key, until] of p.seen) if (until <= receivedTime) p.seen.delete(key);
       if (p.open || (Number.isFinite(p.deadline) && (p.pc.localDescription || p.pc.remoteDescription))) void this.stats(p);
       if (p.open) continue;
+      // A slow STUN server can keep gathering open past the watchdog. Repair a missing
+      // trickle once during this negotiation without extending its deadline.
+      if (p.ready && now < p.deadline && p.deadline - now <= CONNECT_TIMEOUT/2)
+        this.publishCandidateUpdate(p,false);
       if (p.deadline <= now) this.recover(p);
       else if (!p.ready && Number.isFinite(p.deadline)) this.handshake(p);
     }
@@ -583,7 +627,7 @@ export class PeerManager {
       return;
     }
     if (!manual && p.attempts === 1 && p.localOffer && p.pc.signalingState === 'have-local-offer' && p.pc.localDescription) {
-      this.emit(p, 'offer', { negotiationId: p.localOffer, sdp: p.pc.localDescription.sdp });
+      this.publishDescription(p,p.localOffer);
       this.progress(p, '已重新发送连接请求，等待对方回应');
       return;
     }

@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { setImmediate as settle } from 'node:timers/promises';
 import { PeerManager } from '../services/peerManager';
 import type { Signal } from '../services/signalingService';
+import { additionalIceCandidates } from '../services/sdpIceCandidates';
 
 const sdp = (fragment: string) => 'v=0\r\na=ice-ufrag:' + fragment + '\r\n';
 
@@ -12,15 +13,20 @@ class CandidateConnection {
   localDescription?: RTCSessionDescriptionInit;
   remoteDescription?: RTCSessionDescriptionInit;
   onnegotiationneeded?: () => void;
+  onicegatheringstatechange?: () => void;
+  iceGatheringState = 'new';
+  descriptions = 0;
   applied: RTCIceCandidateInit[] = [];
   createDataChannel() { return { readyState:'connecting', close() {} }; }
   async setLocalDescription() {
-    this.localDescription = { type:'offer', sdp:sdp('local') };
-    this.signalingState = 'have-local-offer';
+    const type=this.signalingState === 'have-remote-offer' ? 'answer' : 'offer';
+    this.localDescription = {type,sdp:sdp('local')+'a=ice-pwd:local-password\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=mid:data\r\n'};
+    this.signalingState = type === 'answer' ? 'stable' : 'have-local-offer';
   }
   async setRemoteDescription(value: RTCSessionDescriptionInit) {
     this.remoteDescription = value;
-    this.signalingState = 'stable';
+    this.descriptions++;
+    this.signalingState = value.type === 'offer' ? 'have-remote-offer' : 'stable';
   }
   async addIceCandidate(candidate: RTCIceCandidateInit) { this.applied.push(candidate); }
   close() {}
@@ -54,7 +60,7 @@ async function connectedSignaling(t: TestContext) {
     candidate:`candidate:1 1 UDP 1694498815 198.51.100.1 ${port} typ srflx`, sdpMid:'0', usernameFragment
   });
   await incoming('answer',{negotiationId:await offer(), sdp:sdp('active')});
-  return {pc,incoming,offer,candidate};
+  return {pc,incoming,offer,candidate,sent};
 }
 
 test('offer glare preserves candidates for active ICE credentials and for the eventual answer', async t => {
@@ -85,4 +91,70 @@ test('a candidate with its ICE generation only in the candidate line waits for t
   assert.equal(pc.applied.length,0);
   await incoming('answer',{negotiationId,sdp:sdp('next')});
   assert.deepEqual(pc.applied.map(c=>c.candidate),[candidate]);
+});
+
+const host = 'candidate:1 1 udp 100 192.0.2.1 4000 typ host';
+const mapping = 'candidate:2 1 udp 90 198.51.100.1 4100 typ srflx';
+const lines = (...values: string[]) => values.join('\r\n')+'\r\n';
+const first = lines('v=0','a=ice-ufrag:g1','a=ice-pwd:accepted-password','m=application 9 UDP/DTLS/SCTP webrtc-datachannel',
+  'a=mid:data','a='+host);
+const complete = first + lines('a='+mapping,'a=end-of-candidates');
+
+test('supplemental SDP uses the accepted transport credentials and puts end markers after every candidate', () => {
+  const second = lines('m=audio 9 UDP/TLS/RTP/SAVPF 111','a=mid:audio','a=ice-ufrag:g2','a=ice-pwd:second-password');
+  const restored = additionalIceCandidates(first+second, complete+second+lines('a='+mapping,'a=end-of-candidates'));
+  assert.deepEqual(restored.map(c=>[c.sdpMid,c.sdpMLineIndex,c.usernameFragment,c.candidate]),[
+    ['data',0,'g1',mapping],['audio',1,'g2',mapping],['data',0,'g1',''],['audio',1,'g2','']
+  ]);
+  for (const wrong of [complete.replace('g1','old'),complete.replace('accepted-password','old-password'),
+    complete.replace('mid:data','mid:other'),complete.replace('m=application 9','m=audio 9'),
+    complete.replace('m=application 9','m=application 0')]) assert.deepEqual(additionalIceCandidates(first,wrong),[]);
+  assert.deepEqual(additionalIceCandidates(complete,complete),[]);
+});
+
+test('complete offer and answer recover missing candidates without reapplying SDP or duplicating candidates', async t => {
+  const {pc,incoming,offer,sent}=await connectedSignaling(t);
+  for (const type of ['answer','offer'] as const) {
+    const negotiationId=type === 'answer' ? await offer() : 'peer-offer';
+    await incoming(type,{negotiationId,sdp:first});
+    const before=pc.descriptions;
+    await incoming(type,{negotiationId,sdp:complete});
+    await incoming(type,{negotiationId,sdp:complete});
+    assert.equal(pc.descriptions,before);
+    assert.deepEqual(pc.applied.map(c=>c.candidate),[mapping,'']);
+    pc.applied=[];
+  }
+  pc.iceGatheringState='complete';
+  pc.localDescription!.sdp += lines('a='+mapping,'a=end-of-candidates');
+  const before=sent.filter(s=>s.type==='answer').length;
+  pc.onicegatheringstatechange!();
+  pc.onicegatheringstatechange!();
+  await settle();
+  assert.equal(sent.filter(s=>s.type==='answer').length,before+1);
+});
+
+test('a stalled connection publishes new local candidates once before slow gathering completes', async t => {
+  let now=Date.now(),tick!:()=>void;
+  t.mock.method(Date,'now',()=>now);
+  t.mock.method(globalThis,'setInterval',(fn:()=>void)=>{tick=fn;return 0;});
+  const {pc,sent,incoming}=await connectedSignaling(t);
+  const offers=()=>sent.filter(s=>s.type==='offer');
+  pc.iceGatheringState='gathering';
+  now+=13000;
+  tick(); await settle();
+  assert.equal(offers().length,1);
+  pc.localDescription!.sdp += lines('a='+host);
+  tick(); await settle();
+  assert.equal(offers().length,2);
+  assert.equal(offers()[0].payload.negotiationId,offers()[1].payload.negotiationId);
+  await incoming('status',{state:'hello',resendDescription:true});
+  await settle();
+  const afterResend=offers().length;
+  pc.localDescription!.sdp += lines('a='+mapping);
+  tick(); await settle();
+  assert.equal(offers().length,afterResend);
+  pc.iceGatheringState='complete';
+  pc.localDescription!.sdp += lines('a=end-of-candidates');
+  pc.onicegatheringstatechange!(); await settle();
+  assert.equal(offers().length,afterResend+1);
 });

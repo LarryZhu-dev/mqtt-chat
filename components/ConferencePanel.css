@@ -1,0 +1,39 @@
+.conference-entry, .conference-heading, .conference-actions, .conference-devices, .conference-invite { display:flex; align-items:center; gap:8px; flex-wrap:wrap }
+.conference-entry { gap:2px }
+.conference-entry .btn-icon { padding:7px }
+.conference-overlay { z-index:65 }
+.conference-dialog { width:min(720px,100%); max-width:100%; max-height:90dvh; overflow:auto; padding:20px; display:grid; gap:16px; color:var(--text-primary) }
+.conference-heading { justify-content:space-between }
+.conference-heading h2 { font-size:1.15rem; margin:0 }
+.conference-dialog p { margin:0; font-size:.875rem }
+.conference-dialog small { color:var(--text-muted) }
+.conference-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(220px,100%),1fr)); gap:8px }
+.conference-tile { position:relative; background:#141617; border-radius:10px; overflow:hidden; aspect-ratio:16/10; display:grid; place-items:center; isolation:isolate }
+.conference-tile:fullscreen { border-radius:0; width:100%; height:100% }
+.conference-tile video { width:100%; height:100%; object-fit:contain; position:absolute; inset:0; opacity:0 }
+.conference-tile video.show-picture { opacity:1 }
+.conference-avatar { background:var(--bg-input); color:var(--accent-text); border-radius:50%; width:54px; height:54px; display:grid; place-items:center; font-size:1.4rem }
+.conference-caption { position:absolute; inset:auto 0 0; display:flex; align-items:center; gap:6px; padding:12px 8px 6px; background:linear-gradient(transparent,#000b); font-size:.8rem; color:white }
+.conference-caption span { margin-right:auto; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+.conference-full, .conference-full-error { position:absolute; right:4px; top:4px; background:#0008; color:#fff }
+.conference-full-error { right:38px }
+.conference-play { position:absolute }
+.conference-choice { border:0; margin:0; padding:0; display:grid; gap:6px }
+.conference-choice legend { margin-bottom:8px }
+.conference-choice label, .conference-actions button, .conference-invite button { display:flex; align-items:center; gap:6px }
+.conference-choice label { padding:6px 0 }
+.conference-devices label { display:grid; gap:4px; flex:1; min-width:110px; color:var(--text-secondary); font-size:.8rem }
+.conference-devices select { background:var(--bg-input); color:var(--text-primary); border:0; border-radius:8px; height:36px; padding:0 6px; min-width:0; width:100% }
+.conference-actions button, .conference-invite button { min-height:36px; padding:6px 11px; font-size:.85rem }
+.conference-danger { border:0; background:#9f3440; color:#fff; border-radius:10px; cursor:pointer }
+.conference-dialog button:disabled { opacity:.5; cursor:default }
+.conference-notice, .conference-dismiss { color:var(--warning); font-size:.8rem }
+.conference-dismiss { background:transparent; border:0; cursor:pointer; text-align:start }
+.conference-minimized { position:fixed; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); pointer-events:none }
+@media(max-width:520px) {
+  .conference-overlay {padding:8px}
+  .conference-dialog {padding:14px;gap:12px}
+  .conference-grid {grid-template-columns:repeat(2,minmax(0,1fr))}
+  .conference-tile:only-child {grid-column:1/-1}
+  .conference-tile {aspect-ratio:1.25}
+}

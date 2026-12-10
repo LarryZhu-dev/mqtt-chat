@@ -8,7 +8,7 @@ async function checkPeer(page:Page, name?:string) {
   const dialog=page.getByRole('dialog',{name:'连接诊断'});
   if (name) {
     const route=dialog.locator('.peer-route').filter({has:page.getByText(name,{exact:true})});
-    await expect(route).toContainText(/Direct|Relay|Connected/,{timeout:30000});
+    await expect(route).toContainText(/已直连|已通过备用线路连接|已连接/,{timeout:30000});
   } else {
     await expect(dialog.getByText('等待其他成员加入房间')).toBeVisible();
   }
@@ -126,7 +126,7 @@ test('changing ICE settings keeps waiting messages and the current room session'
   const configure=async()=>{
     await a.getByRole('button',{name:/^连接诊断，/}).click();
     const dialog=a.getByRole('dialog',{name:'连接诊断'});
-    await dialog.getByText('配置 STUN / TURN',{exact:true}).click();
+    await dialog.getByText('高级网络设置',{exact:true}).click();
     await dialog.getByLabel('STUN 地址',{exact:true}).fill('stun:127.0.0.1:53479');
     await dialog.getByRole('button',{name:'保存并重新连接'}).click();
     await expect(dialog).toHaveCount(0);

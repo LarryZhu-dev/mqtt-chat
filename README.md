@@ -1,6 +1,6 @@
 # mqtt-chat
 
-无需注册的浏览器 P2P 聊天室。成员可以发送文字、回复、表情、图片和文件，发起语音、视频或屏幕共享通话，也可以邀请多位房间成员开会。部署只需要静态网页。客户端默认使用公共 MQTT Broker 发现成员，使用 WebRTC 传送内容。
+无需注册的浏览器 P2P 聊天室。成员可以发送文字、回复、表情、图片和文件，发起语音、视频或屏幕共享通话，也可以邀请多位房间成员开会。网页支持静态部署；站点可为无法直连的用户统一提供备用线路。客户端默认使用公共 MQTT Broker 发现成员，使用 WebRTC 传送内容。
 
 ## 本地运行与静态部署
 
@@ -43,9 +43,22 @@ npm run preview
 
 双栈 ICE 收集浏览器允许的 IPv6 与 IPv4 host 候选，以及 STUN 提供的公网映射，有可用 TURN 凭据时也收集中继候选。可达的 IPv6 可以直接连接，IPv4 网络也可尝试 UDP 打洞。最终选择由浏览器 ICE 实现和真实连通性决定。对称 NAT、CGNAT、企业防火墙和 UDP 封锁都可能使直连失败。
 
-点击房间左上角的网络图标，打开 **连接诊断 → 配置 STUN / TURN**。可输入多个以空格分隔的地址。默认 STUN 为 `stun:stun.l.google.com:19302`，留空可仅用 host 候选；TURN 默认为空。有可用服务时填写例如 `turn:turn.example.org:3478?transport=udp` 或 `turns:turn.example.org:5349?transport=tcp`，以及服务商提供的账号和密码。设置存于本标签页，保存后在现有连接上重新协商网络路径，待发送消息继续保留。中继带宽与费用取决于 TURN 提供方。
+用户打开同一个房间即可开始自动连接。浏览器在后台尝试直连；站点提供备用线路时，也会尝试通过备用线路传输加密数据。即使身处同一 Wi-Fi，访客网络或设备隔离也可能阻止直连。
 
-左上角图标在等待成员时为灰色，建立 P2P 连接时显示进度图标，全部数据通道可用时为绿色，部分可用时显示黄色警示，连接失败或断开时为红色。悬停可查看原因，点击可查看每位成员的协商进度和实际网络路径。浏览器 `getStats()` 的已选 candidate pair 中任一端为 relay，就显示 **TURN Relay**。两端实际地址族明确时显示 **IPv6 P2P Direct** 或 **IPv4 P2P Direct**，并列出 UDP/TCP。浏览器隐藏地址或统计时保留未知状态。界面不展示完整 IP。连接失败后可修改 ICE 配置或点击重新连接。
+### 在 Vercel 为全站启用备用线路
+
+仓库自带 Vercel 函数 `api/ice-servers.js`。站点运营者可选择下列方式之一。使用者无需设置账号、密码或服务器地址。
+
+| 中继来源 | Vercel 项目服务端环境变量 |
+| --- | --- |
+| Cloudflare Realtime TURN 托管服务 | 在服务商处创建一个 TURN key，将 key ID 和该 key 的 API token 分别保存为 `TURN_KEY_ID`、`TURN_KEY_API_TOKEN`。函数负责换取临时连接凭据。 |
+| 已有支持 TURN REST 的中继（如 coturn） | 设置 `TURN_URLS` 和 `TURN_SHARED_SECRET`。密钥须与中继的共享密钥一致。地址用空格或逗号分隔，按实际开放的监听端口填写，例如 `turn:relay.example.org:3478?transport=udp` 和 `turns:relay.example.org:443?transport=tcp`。 |
+
+环境变量生效后发布包含 `api/` 和网页的 Vercel 部署。服务商令牌、共享密钥仅存放在服务端。凭据接口为匿名用户提供一小时有效的账号，请按站点用量设置中继配额及接口限流。中继带宽由提供方计量。[Cloudflare 托管凭据说明](https://developers.cloudflare.com/realtime/turn/generate-credentials/)
+
+进房时客户端并行请求同源 `/api/ice-servers` 和建立直连；取得凭据后自动补充线路，凭据在内存中续期。部署只有静态页面时，也可在构建时用 `VITE_ICE_SERVERS_URL` 指定自有 HTTPS 凭据接口（公开地址，不含令牌）。响应格式为 `{"iceServers":[{"urls":["turns:relay.example.org:443?transport=tcp"],"username":"临时账号","credential":"临时密码"}],"ttl":3600}`，`ttl` 的单位是秒。上述 Vercel 函数独立托管时可用 `APP_ORIGIN` 指定允许跨域读取的网页源。接口未配置时仍尝试直连。可在房间左上角的**连接诊断 → 高级网络设置**中覆盖本标签页的 STUN/TURN；默认 STUN 为 `stun:stun.l.google.com:19302`。
+
+左上角图标在等待成员时为灰色，建立 P2P 连接时显示进度图标，全部数据通道可用时为绿色，部分可用时显示黄色警示，连接失败或断开时为红色。悬停可查看原因，点击可查看每位成员的协商进度和实际网络路径。浏览器 `getStats()` 的已选 candidate pair 中任一端为 relay，就显示 **已通过备用线路连接**。两端实际地址族明确时显示 **已直连（IPv6）** 或 **已直连（IPv4）**，并列出 UDP/TCP。浏览器隐藏地址或统计时保留未知状态。界面不展示完整 IP。连接失败后可修改 ICE 配置或点击重新连接。
 
 ## 文件和图片
 

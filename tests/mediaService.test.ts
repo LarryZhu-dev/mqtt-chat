@@ -106,19 +106,21 @@ test('voice invitation requires consent, supports decline and enables no remote 
   assert.ok(m.input('A').tracks.every(track => track.readyState === 'ended'));
 });
 
-test('host admission, four-seat bound, pairwise mesh, state changes, rejoin and cleanup', async t => {
-  const m = mesh(); t.after(m.cleanup);
+test('a five-person video mesh accepts a further member and survives rejoin and departure', async t => {
+  const names = ['A','B','C','D','E','F'];
+  const m = mesh(names); t.after(m.cleanup);
   const a = m.client('A');
-  await a.start(['B','C'], 'video'); await m.flush();
-  await m.client('B').accept(); await m.client('C').accept(); await m.flush();
-  for (const id of ['A','B','C']) assert.equal(m.client(id).getSnapshot().members.filter(p => p.ready).length, 2);
-  a.invite('D'); a.invite('E'); await m.flush();
-  assert.equal(m.client('E').getSnapshot().incoming, null);
-  await m.client('D').accept(); await m.flush();
+  const initialGuests = names.slice(1,5);
+  await a.start(initialGuests, 'video'); await m.flush();
+  await Promise.all(initialGuests.map(id => m.client(id).accept())); await m.flush();
+  for (const id of ['A', ...initialGuests]) assert.equal(m.client(id).getSnapshot().members.filter(p => p.ready).length, 4);
+  a.invite('F'); await m.flush();
+  assert.equal(m.client('F').getSnapshot().incoming?.host, 'A');
+  await m.client('F').accept(); await m.flush();
 
-  for (const id of ['A','B','C','D']) {
-    assert.equal(m.client(id).getSnapshot().members.filter(p => p.ready).length, 3);
-    for (const peer of ['A','B','C','D'].filter(v => v !== id)) {
+  for (const id of names) {
+    assert.equal(m.client(id).getSnapshot().members.filter(p => p.ready).length, names.length - 1);
+    for (const peer of names.filter(v => v !== id)) {
       assert.deepEqual(m.pcs.get(id+peer)!.senders.map(item => item.track?.kind).sort(), ['audio','video']);
     }
   }
@@ -146,10 +148,10 @@ test('host admission, four-seat bound, pairwise mesh, state changes, rejoin and 
   assert.equal(m.pcs.get('AB')!.senders.filter(item => item.track).length, 2);
 
   m.client('D').hangup(); await m.flush();
-  for (const id of ['A','B','C']) assert.equal(m.client(id).getSnapshot().members.length, 2);
+  for (const id of names.filter(id => id !== 'D')) assert.equal(m.client(id).getSnapshot().members.length, names.length - 2);
   assert.ok(m.input('D').tracks.every(track => track.readyState === 'ended'));
   a.hangup(); await m.flush();
-  for (const id of ['A','B','C']) {
+  for (const id of names) {
     assert.equal(m.client(id).getSnapshot().mode, null);
     assert.ok(m.input(id).tracks.every(track => track.readyState === 'ended'));
   }
@@ -165,7 +167,7 @@ test('stale call ids and uninvited peers cannot enable media, change roster or e
   const ready = { type: 'call:ready', callId, mic:true, camera:false, screen:false };
   a.receive('C', ready); b.receive('C', ready); b.receive('C', {type:'call:roster',callId,members:['A','B','C'],revision:99});
   b.receive('A', {type:'call:roster',callId,members:['A','B','C'],revision:0});
-  b.receive('A', {type:'call:roster',callId,members:['A','B','C','D','E'],revision:99});
+  b.receive('A', {type:'call:roster',callId,members:['A','B','C','C'],revision:99});
   b.receive('C', {type:'call:end',callId}); b.receive('A', {type:'call:end', callId:'previous'});
   assert.equal(b.getSnapshot().mode, 'voice'); assert.deepEqual(b.getSnapshot().members.map(m => m.id), ['A']);
   assert.equal(m.pcs.get('AC')!.senders.length, 0); assert.equal(m.pcs.get('BC')!.senders.length, 0);
@@ -218,14 +220,21 @@ test('muted transceivers from glare do not hide an existing active video receive
   alternative.end(); assert.equal(stream.getVideoTracks()[0], active);
 });
 
-test('accepting a screen invitation only opens the recipient microphone', async t => {
-  const m = mesh(['A','B']); t.after(m.cleanup);
-  await m.client('A').start(['B'], 'screen'); await m.flush();
-  const b = m.client('B');
-  await b.accept(); await m.flush();
-  assert.equal(m.input('A').displays, 1);
-  assert.equal(m.input('B').displays, 0);
-  assert.deepEqual(m.input('B').tracks.map(t => t.kind), ['audio']);
-  assert.equal(b.getSnapshot().members[0].flags.screen, true);
-});
+for (const mode of ['voice', 'screen'] as const) {
+  test(`five participants can join a ${mode} call with microphone-only guests`, async t => {
+    const guests = ['B','C','D','E'];
+    const m = mesh(['A', ...guests]); t.after(m.cleanup);
+    await m.client('A').start(guests, mode); await m.flush();
+    await Promise.all(guests.map(id => m.client(id).accept())); await m.flush();
+    const sharing = mode === 'screen';
+    assert.equal(m.input('A').displays, Number(sharing));
+    for (const id of guests) {
+      const state = m.client(id).getSnapshot();
+      assert.equal(state.members.filter(member => member.ready).length, guests.length);
+      assert.equal(state.members.find(member => member.id === 'A')?.flags.screen, sharing);
+      assert.equal(m.input(id).displays, 0);
+      assert.deepEqual(m.input(id).tracks.map(track => track.kind), ['audio']);
+    }
+  });
+}
 

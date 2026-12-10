@@ -132,7 +132,6 @@ export class RoomSession {
       this.users.delete(id); this.peers.removePeer(id,p.sessionId);
     } else {
       const fresh = this.users.get(id)?.sessionId !== p.sessionId;
-      if (this.users.size >= 64 && !this.users.has(id)) return;
       this.sessions.set(id,{joinedAt:p.joinedAt, sessionId:p.sessionId});
       this.users.set(id,{...p.user,sessionId:p.sessionId,lastSeen:Date.now()});
       if (id !== this.user.clientId) {

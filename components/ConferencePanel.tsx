@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { createPortal } from 'react-dom';
 import { Check, Maximize, Mic, MicOff, MonitorUp, Phone, PhoneOff, Users, Video, VideoOff, X } from 'lucide-react';
-import { CallMode, MAX_CALL_MEMBERS, MediaService } from '../services/mediaService';
+import { CallMode, MediaService } from '../services/mediaService';
 import './ConferencePanel.css';
 
 interface Member { clientId: string; username: string }
@@ -127,7 +127,7 @@ export const ConferencePanel: React.FC<Props> = ({ service, members }) => {
       <header className="conference-heading"><div>
         <h2>{state.incoming ? name(state.incoming.host) + ' 邀请你加入' + modeNames[state.incoming.mode] :
           hasCall && state.members.length + state.invited.length > 1 ? '多人会议' : modeNames[state.mode ?? picker ?? 'voice']}</h2>
-        {hasCall && <small>{waiting ? '等待接听' : state.startedAt ? '通话 ' + duration : '正在连接'} · {state.members.length + 1} / {MAX_CALL_MEMBERS} 人</small>}
+        {hasCall && <small>{waiting ? '等待接听' : state.startedAt ? '通话 ' + duration : '正在连接'} · {state.members.length + 1} 人</small>}
       </div>
       {hasCall && <button type="button" className="btn-icon" onClick={() => setCollapsed(true)}>收起</button>}
       {!hasCall && !state.incoming && <button type="button" className="btn-icon" aria-label="取消" onClick={() => {
@@ -135,14 +135,14 @@ export const ConferencePanel: React.FC<Props> = ({ service, members }) => {
         setPicker(null);
       }}><X size={20} /></button>}</header>
       {state.notice && <p className="conference-notice" role="status">{state.notice}</p>}
-      {state.incoming && <p>接听后将启用{state.incoming.mode === 'video' ? '麦克风和摄像头' : '麦克风'}。会议最多容纳 4 人。</p>}
+      {state.incoming && <p>接听后将启用{state.incoming.mode === 'video' ? '麦克风和摄像头' : '麦克风'}。</p>}
       {picker && !hasCall && !state.incoming && <fieldset className="conference-choice">
-        <legend>选择通话成员（最多 3 位）</legend>
+        <legend>选择通话成员</legend>
         {members.filter(m => m.clientId !== service.localId).map(m => {
           const ready = state.readyPeers.includes(m.clientId);
           const checked = selectedPeers.includes(m.clientId);
           return <label key={m.clientId}><input type="checkbox" checked={checked}
-            disabled={state.capturing || !ready || (!checked && selectedPeers.length === 3)}
+            disabled={state.capturing || !ready}
             onChange={() => setSelected(checked ? selectedPeers.filter(id => id !== m.clientId) : [...selectedPeers, m.clientId])} />
             {m.username}{!ready && <small>等待 P2P 连接</small>}</label>;
         })}
@@ -179,10 +179,8 @@ export const ConferencePanel: React.FC<Props> = ({ service, members }) => {
           {state.capturing ? '等待设备授权' : '发起' + modeNames[picker]}</button>}
       </div>
       {hasCall && state.host === service.localId && <div className="conference-invite">
-        {state.members.length + state.invited.length + 1 < MAX_CALL_MEMBERS ?
-          state.readyPeers.filter(id => !state.members.some(m => m.id === id) && !state.invited.includes(id)).map(id =>
-            <button className="btn-icon" type="button" key={id} onClick={() => service.invite(id)}><Users size={16}/>邀请 {name(id)}</button>)
-          : <small>已达 4 人上限（含待接听成员）</small>}
+        {state.readyPeers.filter(id => !state.members.some(m => m.id === id) && !state.invited.includes(id)).map(id =>
+          <button className="btn-icon" type="button" key={id} onClick={() => service.invite(id)}><Users size={16}/>邀请 {name(id)}</button>)}
       </div>}
     </section>
   </div>;

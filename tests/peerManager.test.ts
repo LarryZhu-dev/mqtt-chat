@@ -38,6 +38,20 @@ class FakeConnection {
   }
   async addIceCandidate(value: RTCIceCandidateInit) { this.candidates.push(value); }
 }
+
+test('each discovered room member gets a connection in a large mesh', t => {
+  const previous = globalThis.RTCPeerConnection;
+  globalThis.RTCPeerConnection = FakeConnection as unknown as typeof RTCPeerConnection;
+  t.after(() => { globalThis.RTCPeerConnection = previous; });
+  const manager = new PeerManager({ roomId:'room', localId:'host', sessionId:'host-session', iceServers:[], sendSignal() {} });
+  t.after(() => manager.close());
+  const peerIds = Array.from({length:65}, (_,i) => 'member-' + i);
+  for (const id of peerIds) manager.observePeer(id, id + '-session');
+  const connections = peerIds.map(id => manager.getConnection(id));
+  assert.ok(connections.every(pc => pc instanceof FakeConnection));
+  assert.equal(new Set(connections).size, peerIds.length);
+});
+
 test('queues early ICE, ignores duplicate SDP and stale generations, releases old peers and listeners', async t => {
   t.mock.method(globalThis, 'setInterval', () => 0 as any);
   const previous = globalThis.RTCPeerConnection;

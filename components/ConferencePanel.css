@@ -20,6 +20,10 @@
 .conference-play { position:absolute }
 .conference-choice { border:0; margin:0; padding:0; display:grid; gap:6px }
 .conference-choice legend { margin-bottom:8px }
+.conference-choice, .conference-grid, .conference-invite { min-width:0; overflow-y:auto; overscroll-behavior:contain }
+.conference-choice { max-height:40dvh }
+.conference-grid { max-height:55dvh; grid-auto-rows:max-content }
+.conference-invite { max-height:25dvh }
 .conference-choice label, .conference-actions button, .conference-invite button { display:flex; align-items:center; gap:6px }
 .conference-choice label { padding:6px 0 }
 .conference-devices label { display:grid; gap:4px; flex:1; min-width:110px; color:var(--text-secondary); font-size:.8rem }

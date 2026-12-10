@@ -1,6 +1,5 @@
 /** Mesh membership travels over the room's reliable WebRTC control DataChannel. */
 export type CallMode = 'voice' | 'video' | 'screen';
-export const MAX_CALL_MEMBERS = 4;
 const INVITATION_MS = 45_000;
 const RECONNECT_MS = 45_000;
 
@@ -221,8 +220,8 @@ export class MediaService {
   async start(peers: readonly string[], mode: CallMode, micId?: string, cameraId?: string) {
     if (this.session || this.incoming || this.capturing || this.disposed) return;
     const targets = [...new Set(peers)];
-    if (!targets.length || targets.length >= MAX_CALL_MEMBERS || targets.some(p => !this.online.has(p) || p === this.localId)) {
-      this.notice = '请选择 1 至 3 位已建立 P2P 连接的成员。'; this.emit(); return;
+    if (!targets.length || targets.some(p => !this.online.has(p) || p === this.localId)) {
+      this.notice = '请选择已建立 P2P 连接的成员。'; this.emit(); return;
     }
     const epoch = ++this.epoch;
     this.notice = ''; this.capturing = true; this.emit();
@@ -241,9 +240,6 @@ export class MediaService {
   invite(peer: string) {
     const s = this.session;
     if (!s || s.host !== this.localId || !this.online.has(peer) || s.members.includes(peer) || this.pending.has(peer)) return;
-    if (s.members.length + this.pending.size >= MAX_CALL_MEMBERS) {
-      this.notice = 'Mesh 会议最多 4 人，包含待接听成员。'; this.emit(); return;
-    }
     if (!this.tell(peer, 'invite', { mode: s.mode })) {
       this.notice = '邀请未送达，请检查 P2P 连接。'; this.emit(); return;
     }
@@ -345,7 +341,6 @@ export class MediaService {
       case 'call:accept':
         if (s.host !== this.localId || !this.pending.has(peer)) return;
         this.clearPending(peer);
-        if (s.members.length >= MAX_CALL_MEMBERS) { this.tell(peer, 'end'); return; }
         s.members = [...s.members, peer]; this.publishRoster(); break;
       case 'call:decline':
         if (s.host !== this.localId || !this.pending.has(peer)) return;
@@ -355,7 +350,7 @@ export class MediaService {
       case 'call:roster': {
         const members = p.members;
         if (peer !== s.host || !Number.isSafeInteger(p.revision) || Number(p.revision) <= s.revision ||
-          !Array.isArray(members) || members.length < 2 || members.length > MAX_CALL_MEMBERS ||
+          !Array.isArray(members) || members.length < 2 ||
           !members.includes(this.localId) || !members.includes(peer) || new Set(members).size !== members.length ||
           !members.every(item => typeof item === 'string' && item.length > 0 && item.length <= 128)) return;
         for (const old of s.members) if (!members.includes(old)) { this.detach(old); this.clearRecovery(old); }

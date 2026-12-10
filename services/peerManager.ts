@@ -56,7 +56,6 @@ interface Peer {
 const MAX_FRAME = 64 * 1024;
 const BUFFER_LIMIT = 512 * 1024;
 const CONNECT_TIMEOUT = 25_000;
-const MAX_PEERS = 32;
 
 function family(address: unknown) {
   if (typeof address !== 'string') return 0;
@@ -186,7 +185,6 @@ export class PeerManager {
       this.retired.set(id + '.' + p.session, Date.now() + SIGNAL_TTL_MS * 2);
       this.removePeer(id, p.session);
     }
-    if (this.peers.size + this.creationFailures.size >= MAX_PEERS) return;
     const last = this.departed.get(id + '.' + session);
     const epoch = last ? last.epoch + (this.leader(id) ? 1 : 0) : 0;
     p = this.create(id, session, epoch, 0);

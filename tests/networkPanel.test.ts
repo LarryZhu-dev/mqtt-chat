@@ -23,4 +23,9 @@ test('both candidate rows remain available while waiting and when only one side 
   const discovered=render({...peer,localDirectPaths:'UDP 设备接口'});
   assert.match(discovered,/UDP 设备接口/);
   assert.match(discovered,/尚未确认对方的直连地址/);
+  const probing=render({...peer,localDirectPaths:'UDP 设备接口',remoteDirectPaths:'UDP 设备接口',
+    iceChecks:'本机已发出线路检查，统计中尚未收到应答',chatTransport:'聊天通道正在打开'});
+  assert.match(probing,/统计中尚未收到应答/);
+  assert.match(probing,/聊天通道正在打开/);
+  assert.match(probing,/复制诊断/);
 });

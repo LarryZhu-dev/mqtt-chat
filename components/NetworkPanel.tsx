@@ -14,13 +14,34 @@ export function NetworkPanel({peers,users,signalingReady,close,retry,apply}: {
 }) {
   const [settings,setSettings] = useState(readIce);
   const [error,setError] = useState('');
+  const [copyResult,setCopyResult] = useState('');
+  async function copyDiagnostics() {
+    const report = peers.map((peer,i) => [
+      `连接 ${i+1} · ${stateLabels[peer.state]} ${peer.protocol}`.trimEnd(),
+      peer.detail,
+      '本机发现 · ' + (peer.localDirectPaths || '尚未观测到本机直连地址'),
+      '对方地址 · ' + (peer.remoteDirectPaths || '尚未确认对方的直连地址'),
+      peer.iceChecks || '尚未取得线路检查统计',
+      peer.chatTransport
+    ].filter(Boolean).join('\n')).join('\n\n');
+    try {
+      await navigator.clipboard.writeText(report);
+      setCopyResult('已复制');
+    } catch { setCopyResult('复制不可用，可直接选择诊断文字'); }
+  }
   return <div className="modal-overlay" onClick={close}><section role="dialog" aria-label="连接诊断" className="modal-content network-panel" onClick={e=>e.stopPropagation()}>
-    <header className="flex justify-between items-center"><h2>连接诊断</h2><button aria-label="关闭" className="btn-icon" onClick={close}><X/></button></header>
+    <header className="flex items-center gap-2"><h2 className="flex-1">连接诊断</h2>
+      {!!peers.length && <button className="btn-icon" type="button" onClick={copyDiagnostics}>复制诊断</button>}
+      <button aria-label="关闭" className="btn-icon" onClick={close}><X/></button></header>
+    {copyResult && <small role="status">{copyResult}</small>}
     {peers.map(p=><div key={p.id} className="peer-route"><strong>{users.get(p.id)?.username || p.id}</strong><span>{stateLabels[p.state]} {p.protocol}</span>
       {p.detail && <small>{p.detail}</small>}
+      {!p.open && p.iceChecks && <small>{p.iceChecks}</small>}
       <details><summary>直连地址类型</summary>
         <p>本机发现 · {p.localDirectPaths || '尚未观测到本机直连地址'}</p>
         <p>对方地址 · {p.remoteDirectPaths || '尚未确认对方的直连地址'}</p>
+        {p.open && p.iceChecks && <p>{p.iceChecks}</p>}
+        {p.chatTransport && <p>{p.chatTransport}</p>}
       </details>
       {['Failed','Disconnected'].includes(p.state) && <button onClick={()=>retry(p.id)}>重新连接</button>}</div>)}
     {peers.length===0 && <p>{signalingReady

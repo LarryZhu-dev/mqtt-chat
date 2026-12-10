@@ -3,6 +3,7 @@ import {
   type Signal, type SignalType
 } from './signalingService.ts';
 import { PeerSignalClock } from './peerSignalClock.ts';
+import { describeIceChecks, describeChatTransport, selectedCandidatePair } from './iceChecks.ts';
 import { addressFamily, candidateFragment, fragments, IcePathEvidence, observedDirectPaths } from './icePathEvidence.ts';
 import { additionalIceCandidates } from './sdpIceCandidates.ts';
 export { observedDirectPaths } from './icePathEvidence.ts';
@@ -17,6 +18,8 @@ export interface PeerSnapshot {
   detail: string;
   localDirectPaths?: string;
   remoteDirectPaths?: string;
+  iceChecks?: string;
+  chatTransport?: string;
 }
 export interface PeerManagerOptions {
   roomId: string;
@@ -62,6 +65,7 @@ interface Peer {
   readingStats: boolean;
   localEvidence: IcePathEvidence;
   remoteEvidence: IcePathEvidence;
+  lastChecks?: {localGeneration:string; remoteGeneration:string; description:string};
 }
 
 const MAX_FRAME = 64 * 1024;
@@ -84,16 +88,7 @@ function negotiationStage(p: Peer): Stage {
 
 /** Only a transport-selected pair (or Firefox's explicit selected flag) identifies the active route. */
 export function selectedRoute(stats: RTCStatsReport): Pick<PeerSnapshot, 'state' | 'protocol' | 'detail'> {
-  let selectedPair: any;
-  let explicitlySelected: any;
-  stats.forEach(report => {
-    if (report.type === 'transport' && report.selectedCandidatePairId) {
-      const pair = stats.get(report.selectedCandidatePairId);
-      if (pair?.type === 'candidate-pair') selectedPair = pair;
-    }
-    if (report.type === 'candidate-pair' && report.selected === true) explicitlySelected = report;
-  });
-  const pair = selectedPair ?? explicitlySelected;
+  const pair = selectedCandidatePair(stats);
   const local = pair && stats.get(pair.localCandidateId);
   const remote = pair && stats.get(pair.remoteCandidateId);
   const protocol = String(local?.protocol || remote?.protocol || '').toUpperCase();
@@ -313,8 +308,13 @@ export class PeerManager {
     if (!p.ready) return '联系对方超时，请确认对方仍在房间';
     if (p.pc.signalingState === 'have-local-offer') return '对方设备没有回应连接请求，请重试';
     if (!p.pc.remoteDescription) return '双方还未完成连接信息交换，请重试';
-    if (['connected','completed'].includes(p.pc.iceConnectionState))
+    const dtls = p.pc.sctp?.transport?.state;
+    if (dtls === 'failed') return '加密连接建立失败，聊天通道未能打开';
+    if (['connected','completed'].includes(p.pc.iceConnectionState)) {
+      if (dtls === 'connecting') return '线路已接通，但建立加密连接超时';
+      if (dtls === 'connected' && p.pc.sctp?.state !== 'connected') return '加密连接已建立，但数据传输连接未就绪';
       return '线路已接通，但聊天通道未能打开，请重试';
+    }
     const error = p.candidateError ? '（ICE ' + p.candidateError + '）' : '';
     const relay = this.options.iceServers.some(server => [server.urls].flat().some(url => /^turns?:/i.test(url)));
     return (relay ? '已联系到对方，但当前网络没有接通直连或备用线路' : '已联系到对方，但无法直连，当前没有可用的备用线路') + error;
@@ -334,6 +334,8 @@ export class PeerManager {
     p.open = false;
     p.deadline = Math.min(p.deadline, Date.now() + retryDelay);
     this.status(p, state, detail);
+    this.publishPaths(p);
+    void this.stats(p);
     if (wasOpen) this.options.onClose?.(p.id);
   }
 
@@ -575,8 +577,15 @@ export class PeerManager {
 
   private publishPaths(p: Peer, stats?: RTCStatsReport) {
     const paths = observedDirectPaths(stats,p.localEvidence,p.remoteEvidence);
-    if (paths.localDirectPaths !== (p.snapshot.localDirectPaths ?? '') || paths.remoteDirectPaths !== (p.snapshot.remoteDirectPaths ?? '')) {
-      p.snapshot = {...p.snapshot,...paths};
+    const localGeneration = p.localEvidence.generation, remoteGeneration = p.remoteEvidence.generation;
+    if (stats) p.lastChecks = {localGeneration,remoteGeneration,description:describeIceChecks(stats)};
+    else if (p.lastChecks && (p.lastChecks.localGeneration !== localGeneration || p.lastChecks.remoteGeneration !== remoteGeneration))
+      p.lastChecks = undefined;
+    const iceChecks = p.lastChecks?.description;
+    const chatTransport = describeChatTransport(p.pc,p.channel);
+    if (paths.localDirectPaths !== (p.snapshot.localDirectPaths ?? '') || paths.remoteDirectPaths !== (p.snapshot.remoteDirectPaths ?? '') ||
+        iceChecks !== p.snapshot.iceChecks || chatTransport !== p.snapshot.chatTransport) {
+      p.snapshot = {...p.snapshot,...paths,iceChecks,chatTransport};
       this.changed();
     }
   }

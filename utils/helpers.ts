@@ -51,39 +51,36 @@ export const generateAvatarFromSeed = (seed: string): { base64: string; color: s
   };
 };
 
-// Image Compression
-export const compressImage = (file: File, maxWidth: number = 600, quality: number = 0.7): Promise<string> => {
-  return new Promise((resolve, reject) => {
+export async function compressImageFile(file: File, maxDimension = 600, quality = 0.7): Promise<File> {
+  const url = URL.createObjectURL(file);
+  try {
+    const img = new Image();
+    img.src = url;
+    await img.decode();
+    const scale = Math.min(1, maxDimension / Math.max(img.naturalWidth, img.naturalHeight));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
+    canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
+    const context = canvas.getContext('2d');
+    if (!context) throw new Error('浏览器无法压缩图片');
+    context.drawImage(img, 0, 0, canvas.width, canvas.height);
+    const blob = await new Promise<Blob>((resolve,reject) =>
+      canvas.toBlob(value => value ? resolve(value) : reject(new Error('图片编码失败')), 'image/jpeg', quality));
+    return new File([blob], (file.name.replace(/\.[^.]+$/, '') || 'image').slice(0,240) + '.jpg',
+      {type:'image/jpeg', lastModified:file.lastModified});
+  } finally { URL.revokeObjectURL(url); }
+}
+
+// Presence avatars are small profile metadata. Chat images use binary file transfer.
+export async function compressImage(file: File, maxDimension = 100, quality = 0.6): Promise<string> {
+  const image = await compressImageFile(file, maxDimension, quality);
+  return new Promise((resolve,reject) => {
     const reader = new FileReader();
-    reader.readAsDataURL(file);
-    reader.onload = (event) => {
-      const img = new Image();
-      img.src = event.target?.result as string;
-      img.onload = () => {
-        const canvas = document.createElement('canvas');
-        let width = img.width;
-        let height = img.height;
-
-        if (width > maxWidth) {
-          height = (height * maxWidth) / width;
-          width = maxWidth;
-        }
-
-        canvas.width = width;
-        canvas.height = height;
-        const ctx = canvas.getContext('2d');
-        if (!ctx) {
-            reject(new Error("Canvas context not available"));
-            return;
-        }
-        ctx.drawImage(img, 0, 0, width, height);
-        resolve(canvas.toDataURL('image/jpeg', quality));
-      };
-      img.onerror = (error) => reject(error);
-    };
-    reader.onerror = (error) => reject(error);
+    reader.onload = () => resolve(String(reader.result));
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(image);
   });
-};
+}
 
 export const STORAGE_KEY_USER = 'emqx_chat_user';
 export const STORAGE_KEY_BROKER = 'emqx_chat_custom_broker';

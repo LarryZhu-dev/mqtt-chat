@@ -1,20 +1,110 @@
-<div align="center">
-<img width="1200" height="475" alt="GHBanner" src="https://github.com/user-attachments/assets/0aa67016-6eaf-458a-adb2-6e31a0763ed6" />
-</div>
+# mqtt-chat
 
-# Run and deploy your AI Studio app
+无需注册的浏览器 P2P 聊天室。成员可以发送文字、回复、表情、图片和文件，发起语音、视频或屏幕共享通话，也可以邀请最多四人开会。部署只需要静态网页。客户端默认使用公共 MQTT Broker 发现成员，使用 WebRTC 传送内容。
 
-This contains everything you need to run your app locally.
+## 本地运行与静态部署
 
-View your app in AI Studio: https://ai.studio/apps/drive/1rthhGqQjkQBAvqpDbHlBbZ64QyZ6Y-op
+本仓库使用 React 18、TypeScript、Vite 和 mqtt.js。开发与验收使用 Node.js 24。
 
-## Run Locally
+```sh
+npm ci
+npm run dev
+```
 
-**Prerequisites:**  Node.js
+打开终端显示的 localhost 地址。通过手机、局域网地址或公网域名访问时，请使用 HTTPS，以启用 Web Crypto、摄像头、麦克风和本地文件存储。编译和预览生产版使用以下命令。
 
+```sh
+npm run typecheck
+npm run build
+npm run preview
+```
 
-1. Install dependencies:
-   `npm install`
-2. Set the `GEMINI_API_KEY` in [.env.local](.env.local) to your Gemini API key
-3. Run the app:
-   `npm run dev`
+将 `dist/` 整个目录放在 HTTPS 静态站点根目录即可。运行应用无需 API Key、应用数据库、公网 IPv4、路由器端口映射或自行运营信令服务器。
+
+## 进入房间
+
+- 在大厅使用随机昵称和头像，或自行设置。公开房间显示在列表中，可按房间 ID 加入。
+- 私密房间由浏览器生成 256 位邀请密钥。创建者点击房间 ID 旁的复制按钮，接收者打开**完整链接**，包括 `#key=…`。仅有房间 ID 无法加入原私密会话。
+- 需要自己的 Broker 时，在大厅输入 MQTT 5 WebSocket 的 TLS 主机、端口、路径和可选凭据。邀请只包含 Broker 端点。接收者可自行认证，同端点保存的凭据可在本机复用。自定义 Broker 的房间不会公告到公共大厅。
+- 房间设置保留公开与私密切换投票。一票否决会撤销申请。全员同意或原有的 60 秒投票期届满后，发起者通过已连接的数据通道准备新模式，收到在线成员确认后提交。连接不齐时会提示重试。转为私密时生成新密钥，地址栏和复制链接同步更新，媒体连接随之重新协商。其他成员应使用新链接。
+
+## 通信架构
+
+| 层 | 实现与职责 |
+| --- | --- |
+| 发现与控制 | 默认 `wss://broker.emqx.io:8084/mqtt`。MQTT 承载大厅公告、房间配置、投票、加入、离开、遗嘱和 5 秒心跳。公开公告带 15 秒过期时间。 |
+| 信令 | 每个客户端订阅 `darkmqtt/room/{roomId}/signal/{clientId}`。Offer、Answer、ICE、重启及协商状态定向发送，消息有效期 30 秒，关闭 retain。接收端复核源、目标、房间、双端会话、连接代数、过期时间和消息 ID。 |
+| 传输 | 每对在线成员建立一条原生 `RTCPeerConnection`。有序可靠 DataChannel 承载聊天、回执、反应、二进制文件及通话控制。同一连接通过 RTP 传送摄像头、麦克风和屏幕轨道。 |
+| 生命周期 | `roomSession.ts` 组织成员和各项服务。`peerManager.ts` 串行处理 SDP 与提前到达的 ICE，处理同时发起的 Offer，识别旧协商，自动 ICE restart 或重建连接。退出时关闭通道、连接、采集和监听器。 |
+
+发送时在本地立即显示消息。多个目标分别确认同一条消息，全部 ACK 到齐后显示「已送达」。无人连接时显示「等待连接」。指定目标重连后重发未确认消息，接收端按发送者和 ID 去重。首次独自在空房发出的消息等待第一位成员。本地未发送队列和聊天记录位于当前房间会话内存中，关闭或刷新页面会丢失；文件检查点单独持久化。
+
+## IPv6、STUN、TURN 和诊断
+
+双栈 ICE 收集浏览器允许的 IPv6 与 IPv4 host 候选，以及 STUN 提供的公网映射，有可用 TURN 凭据时也收集中继候选。可达的 IPv6 可以直接连接，IPv4 网络也可尝试 UDP 打洞。最终选择由浏览器 ICE 实现和真实连通性决定。对称 NAT、CGNAT、企业防火墙和 UDP 封锁都可能使直连失败。
+
+点击 **连接诊断 → 配置 STUN / TURN**。可输入多个以空格分隔的地址。默认 STUN 为 `stun:stun.l.google.com:19302`，留空可仅用 host 候选；TURN 默认为空。有可用服务时填写例如 `turn:turn.example.org:3478?transport=udp` 或 `turns:turn.example.org:5349?transport=tcp`，以及服务商提供的账号和密码。设置存于本标签页，保存后在现有连接上重新协商网络路径，待发送消息继续保留。中继带宽与费用取决于 TURN 提供方。
+
+诊断面板分别显示 MQTT 在线状态、已打开的数据通道数量以及每位成员的连接状态。浏览器 `getStats()` 的已选 candidate pair 中任一端为 relay，就显示 **TURN Relay**。两端实际地址族明确时显示 **IPv6 P2P Direct** 或 **IPv4 P2P Direct**，并列出 UDP/TCP。浏览器隐藏地址或统计时保留未知状态。界面不展示完整 IP。连接失败后可修改 ICE 配置或点击重新连接。
+
+## 文件和图片
+
+1. 点击回形针选择一个或多个文件。每个收件人单独接受或拒绝。卡片显示发送方、接收方、文件名、类型、大小、确认进度、速度和剩余时间。
+2. 发送端通过 `File.slice()` 读取，每个二进制帧限制在协商的 SCTP `maxMessageSize` 和 64 KiB 之内。帧包含传输 ID、本轮令牌、序号、字节偏移和 SHA-256。单个窗口最多 16 块，DataChannel 高水位和 `bufferedamountlow` 共同限制积压。
+3. 接收端在 Worker 中写入 OPFS，每 8 块及最后一块刷新到盘并保存连续字节检查点，再发送累计 ACK。重复块不会重复写入，损坏或乱序块会停止并提示从检查点重试。发送前与接收完成后均使用 4 MiB 叶摘要的 SHA-256 链验证整个文件。
+4. 任一方可以暂停、继续或取消。重连后交换接收端已保存的偏移。原标签页刷新后可恢复传输记录，发送端重新选择原文件后核对元数据和整文件指纹。已完成的文件可以保存，也可以从卡片移除以释放空间。
+5. 接收前检查浏览器配额，同时处理真实写入错误。缺少 OPFS 随机写入时降级为 IndexedDB 分块，单文件上限 32 MiB。浏览器清理站点数据、隐私窗口关闭或磁盘空间不足都可能使恢复点失效。
+6. 图片按钮和剪贴板会在本机压缩 JPEG，显示预览，使用同一个二进制附件协议发送。对方接受后可从消息气泡打开灯箱。发送其他格式的原图可使用回形针。
+
+## 语音、视频与会议
+
+从工具栏选择通话类型和成员。发起和接听都需要用户主动操作。每个参与者可以选择输入设备、静音、开关摄像头、全屏查看画面和退出。屏幕共享调用浏览器自己的选择器，可选整屏、窗口或标签页，具体选项由浏览器提供。停止共享会释放屏幕采集轨道，并恢复仍启用的摄像头。通话音频来自麦克风。
+
+会议使用全连接 Mesh，每个参与者向其他每人发送媒体。四人共有六条双向连接，每人最多发送三份，同一条连接也服务文字与附件。会议人数上限含主持人在内为四人。主持人结束会议时所有人停止通话，其他人退出时其余成员继续。网络瞬断可在恢复期内重新加入，刷新页面后需重新接听。
+
+数据 Mesh 的连接总数为 `n × (n − 1) / 2`，单客户端最多管理 32 个远端连接。这个保护上限不代表推荐房间规模。已做端到端验收的会议规模为四人。更大规模需要先测上行带宽、编码负载和移动设备耗电。
+
+## 安全与本地数据
+
+- 私密邀请密钥保留在 URL fragment 中。Web Crypto 用 HKDF-SHA-256 派生不同用途的密钥，AES-GCM 认证并加密定向信令以及私密房间的成员、配置和投票数据。Broker 仍能观察主题、连接时间、收件标识和流量规模。
+- 公开房间允许同一 Broker 上的其他客户端读取控制信息和参与协商。昵称由用户填写。持有私密邀请表示可以参与该房间，也不证明持有者的个人身份。公开转私密不能撤回其他人已读到的信息。
+- WebRTC 使用 DTLS/DataChannel 与 DTLS-SRTP 保护传输。直连时通信双方可能获知彼此的网络地址。使用外部头像或 STUN 服务也会产生对相应服务的请求。
+- 自定义 Broker 凭据按用户现有配置保存在本机浏览器，TURN 凭据保存在本标签页。邀请链接不携带任何 Broker 或 TURN 密码。共享设备上可通过浏览器清理站点数据，清理前先保存需要保留的文件。
+
+## 运行测试
+
+```sh
+npm run typecheck
+npm test
+npm run build
+npm run test:e2e
+node --test tests/network-paths.mjs
+```
+
+应用端到端套件需要 Docker、本机 Chrome 或 Playwright Chromium、OpenSSL。Windows 可使用 Git 自带的 OpenSSL。可用 `CHROME_PATH` 和 `OPENSSL_PATH` 指定路径；没有浏览器时可执行 `npx playwright install chromium`。端到端测试启动临时 Mosquitto 2、回环 TLS WebSocket 入口和生产构建预览，测试结束自动关闭。测试 Broker 的口令和证书每次生成，所有端口仅监听本机。应用运行环境无需这些测试服务。
+
+默认文件套件使用 16 MiB。要实传 1,025 MiB，在 PowerShell 执行以下命令，并留出源文件、接收副本及下载文件所需的临时空间。
+
+```powershell
+$env:P2P_LARGE_FILE = '1'
+npm run test:e2e
+```
+
+独立的网络套件使用浏览器原生 PeerConnection 和进程内信令桥。设置 `TEST_TURN_URL`、`TEST_TURN_USERNAME`、`TEST_TURN_PASSWORD` 可验证真实中继。设置 `TEST_SECOND_BROWSER=firefox` 可测 Chromium/Firefox 互通，需先安装 Playwright Firefox。
+
+## 验收记录与现场复核
+
+2026 年 12 月 10 日完成 TypeScript 检查、Vite 生产构建、22 项单元与协议测试，以及 12 项应用端到端用例（含大文件和 ICE 配置变更）。另外运行了独立浏览器网络测试。
+
+| 场景 | 本机实测 |
+| --- | --- |
+| 私密聊天与权限 | 独立 Chromium 上下文完成加入、文本回执、回复、@、表情和退出。监听 Broker 验证未发布聊天正文，错误邀请密钥不能建立原房间连接。 |
+| 房间控制 | 公开列表发现、否决、全员通过、公开与私密双向切换、切换后的聊天；自定义 Broker 的错误密码提示和正确密码登录。默认公共 EMQX 端点另行通过 MQTT 5 连接及定向主题订阅检查。 |
+| 网络路径 | 同机实际选中 IPv4 UDP 直连。未授权暴露地址的浏览器也报告过直连但 IP 族未知。本机 TURN 服务通过真实中继传输文字和二进制；不可达 STUN 下仍可本机直连，禁止直连且没有 TURN 时最终显示 Failed。随后为双方添加 TURN，原连接对象恢复为中继并实际传输数据。Chrome 与 Firefox 完成数据互通。 |
+| 附件 | 16 MiB 暂停、双方刷新、重选原文件与继续；1,025 MiB 实际传输、OPFS 写入、下载后独立流式 SHA-256 相同。配额不足提示、IndexedDB 降级下载、图片预览与灯箱已测。 |
+| 显示与控制 | 360×740 和 390×844 视口操作诊断、输入框、通话选择和长文件名卡片，控件可见且无横向溢出。 |
+| 通话与会议 | 一对一语音、拒接与断线重建；三人及四人 Mesh 的每对连接均检查音频接收字节与解码视频帧。加入、离开、异常关页、静音、恢复摄像头、设备切换、全屏、屏幕轨道替换和挂断释放已测。采集使用浏览器合成设备。 |
+
+**跨网络复核**需要两台位于不同出口的设备。本机缺少可用的全局 IPv6 和第二条独立运营商线路。分别在双栈 IPv6、IPv4 家宽、CGNAT / 移动热点、禁用 IPv6 的网络上打开同一邀请，先不配置 TURN，再使用有效的 TURN 凭据。双方各发送消息、传输文件并通话，记录面板中实际选中的协议、地址族、Direct/Relay 或 Failed，记录重连后的新结果。相同局域网的两台物理设备、真机权限弹窗、真实摄像头/麦克风、移动 Safari、不同平台提供的屏幕来源和弱网持续通话尚待现场验证。
+
+需要扩展到更大会议时，可复用现有邀请与成员界面，在媒体服务层引入可选 SFU。需要让用户核对对方身份时，可进一步提供独立于 Broker 和共享邀请的设备指纹核验。

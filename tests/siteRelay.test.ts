@@ -8,16 +8,23 @@ import {SiteRelay, requestSiteRelay} from '../services/siteRelay';
 const site = new Request('https://chat.example.test/api/ice-servers');
 const urls = ['turn:relay.example.test:3478?transport=udp','turns:relay.example.test:443?transport=tcp'];
 function relayEnv(t: import('node:test').TestContext, values:Record<string,string>) {
-  for (const name of ['TURN_URLS','TURN_SHARED_SECRET','TURN_KEY_ID','TURN_KEY_API_TOKEN','APP_ORIGIN']) {
+  for (const name of ['VITE_ENABLE_RELAY','TURN_URLS','TURN_SHARED_SECRET','TURN_KEY_ID','TURN_KEY_API_TOKEN','APP_ORIGIN']) {
     const previous=process.env[name];
     if (name in values) process.env[name]=values[name]; else delete process.env[name];
     t.after(()=>{if(previous===undefined) delete process.env[name]; else process.env[name]=previous;});
   }
 }
 
+test('the direct-only site never contacts a TURN provider even if credentials exist', async t=>{
+  relayEnv(t,{TURN_KEY_ID:'unused',TURN_KEY_API_TOKEN:'unused'});
+  const fetch=t.mock.method(globalThis,'fetch');
+  assert.equal((await GET(site)).status,204);
+  assert.equal(fetch.mock.callCount(),0);
+});
+
 test('the site issues temporary TURN REST credentials without exposing the shared secret', async t => {
   const secret=crypto.randomUUID();
-  relayEnv(t,{TURN_URLS:urls.join(' '),TURN_SHARED_SECRET:secret});
+  relayEnv(t,{VITE_ENABLE_RELAY:'true',TURN_URLS:urls.join(' '),TURN_SHARED_SECRET:secret});
   const issued=await GET(site);
   assert.equal(issued.headers.get('Cache-Control'),'no-store');
   const data=await issued.json();
@@ -30,7 +37,7 @@ test('the site issues temporary TURN REST credentials without exposing the share
 
 test('the Vercel endpoint obtains managed credentials and the client accepts UDP and TLS routes', async t => {
   const token=crypto.randomUUID();
-  relayEnv(t,{TURN_KEY_ID:'test-key',TURN_KEY_API_TOKEN:token});
+  relayEnv(t,{VITE_ENABLE_RELAY:'true',TURN_KEY_ID:'test-key',TURN_KEY_API_TOKEN:token});
   const iceServers=[{urls:['stun:relay.example.test:3478']},{urls,username:'temporary',credential:'lease'}];
   t.mock.method(globalThis,'fetch',async(input:string,init:RequestInit)=>{
     if(input===site.url) return GET(site);

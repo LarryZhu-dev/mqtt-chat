@@ -2,6 +2,7 @@
 export async function GET(request) {
   const env = process.env;
   const headers = { 'Cache-Control': 'no-store', Vary: 'Origin' };
+  if (env.VITE_ENABLE_RELAY !== 'true') return new Response(null, {status:204, headers});
   const origin = request?.headers.get('Origin');
   if (origin && origin !== new URL(request.url).origin) {
     if (origin !== env.APP_ORIGIN) return new Response(null, {status:403, headers});

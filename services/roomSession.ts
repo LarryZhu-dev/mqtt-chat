@@ -6,7 +6,7 @@ import { PeerManager, type PeerSnapshot } from './peerManager';
 import { MqttService } from './mqttService';
 import { RoomVote, type ActiveVote } from './roomVote';
 import { brokerAddress } from './roomLinks';
-import { iceServers, readIce } from './iceSettings';
+import { iceServers, readIce, RELAY_ENABLED } from './iceSettings';
 import { hasTurn, SiteRelay } from './siteRelay';
 
 interface RoomEvents {
@@ -32,7 +32,7 @@ export class RoomSession {
   readonly chat: ChatDelivery;
   readonly vote: RoomVote;
   private userIce = iceServers(readIce());
-  private readonly siteRelay: SiteRelay;
+  private readonly siteRelay?: SiteRelay;
   private readonly mqtt: MqttService;
   private readonly sessionId = crypto.randomUUID();
   private readonly joinedAt = Date.now();
@@ -43,6 +43,7 @@ export class RoomSession {
   private config?: RoomConfig;
   private heartbeat?: ReturnType<typeof setInterval>;
   private maintenance?: ReturnType<typeof setInterval>;
+  private networkEvents = new AbortController();
   private connected = false;
   private subscribed = false;
   private connectionGeneration = 0;
@@ -75,7 +76,7 @@ export class RoomSession {
       },
       onPeers:events.peers
     });
-    this.siteRelay = new SiteRelay(servers => this.peers.updateIceServers([...this.userIce,...servers], false));
+    if (RELAY_ENABLED) this.siteRelay = new SiteRelay(servers => this.peers.updateIceServers([...this.userIce,...servers], false));
     this.media = new MediaService(user.clientId,this.peers);
     this.files = new FileTransferService({localId:user.clientId,
       roomId:[room.customBroker ? brokerAddress(room.customBroker) : 'default',room.id,room.secret?.slice(-12) ?? 'public'].join('/'),
@@ -118,9 +119,15 @@ export class RoomSession {
     return {type,user:this.user,roomId:this.room.id,sessionId:this.sessionId,joinedAt:this.joinedAt};
   }
   async start() {
-    if (!hasTurn(this.userIce)) this.siteRelay.start();
+    if (!hasTurn(this.userIce)) this.siteRelay?.start();
     const will = await this.mqtt.makeWill(this.payload('signal-offline'));
     if (this.disposed) return;
+    if (typeof window !== 'undefined') {
+      const retry = () => { if (this.subscribed) this.peers.retryAfterNetworkChange(); };
+      const options = {signal:this.networkEvents.signal};
+      window.addEventListener('online',retry,options);
+      (navigator as Navigator & {connection?: EventTarget}).connection?.addEventListener('change',retry,options);
+    }
     this.mqtt.connect(() => this.report(this.subscribe(this.connectionGeneration)),will);
     this.maintenance = setInterval(() => { this.chat.tick(); this.vote.tick(); },1000);
     this.heartbeat = setInterval(() => this.beat(),5000);
@@ -192,10 +199,11 @@ export class RoomSession {
 
   configureIceServers(servers: RTCIceServer[]) {
     const manualRelay = hasTurn(servers);
-    this.peers.updateIceServers(manualRelay ? servers : [...servers,...this.siteRelay.servers]);
+    if (manualRelay && !this.siteRelay) throw new Error('本站仅使用直连');
+    this.peers.updateIceServers(manualRelay ? servers : [...servers,...(this.siteRelay?.servers ?? [])]);
     this.userIce = servers;
-    if (manualRelay) this.siteRelay.stop();
-    else this.siteRelay.start();
+    if (manualRelay) this.siteRelay?.stop();
+    else this.siteRelay?.start();
   }
 
   sendMessage(message: ChatMessage, image?: File) {
@@ -210,7 +218,8 @@ export class RoomSession {
   }
   dispose() {
     this.disposed=true;
-    this.siteRelay.stop();
+    this.networkEvents.abort();
+    this.siteRelay?.stop();
     clearInterval(this.heartbeat); clearInterval(this.maintenance); clearTimeout(this.retrySubscription);
     this.media.dispose(); this.files.dispose(); this.peers.close();
     this.pendingImages.clear();

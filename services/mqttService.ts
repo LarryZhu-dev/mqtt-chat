@@ -72,7 +72,7 @@ export class MqttService {
         }
         if (this.disposed || !data) return;
         if (topic === this.root + '/presence' && this.root.endsWith('/' + data.roomId) &&
-            ['join','leave','heartbeat'].includes(data.type) && validId(data.sessionId) && Number.isFinite(data.joinedAt) &&
+            ['join','leave','heartbeat','signal-offline'].includes(data.type) && validId(data.sessionId) && Number.isFinite(data.joinedAt) &&
             validId(data.user?.clientId) && typeof data.user.username === 'string' && data.user.username.length <= 128 &&
             (data.user.avatarBase64 == null || typeof data.user.avatarBase64 === 'string') &&
             (data.user.avatarColor == null || typeof data.user.avatarColor === 'string')) this.callbacks.onPresence?.(data);
@@ -111,10 +111,11 @@ export class MqttService {
   publishRoomConfig(config: RoomConfig) { return this.publishControl('config', config, true); }
   sendVote(payload: VotePayload) { return this.publishControl('vote', payload); }
 
-  sendSignal(target: string, wire: unknown) {
-    if (validId(target) && this.client?.connected)
-      this.client.publish(this.root + '/signal/' + target, JSON.stringify(wire),
-        {qos:1, retain:false, properties:{messageExpiryInterval:30}});
+  async sendSignal(target: string, wire: unknown): Promise<void> {
+    if (!validId(target)) throw new Error('信令目标无效');
+    if (!this.client?.connected || this.disposed) throw new Error('MQTT 信令未连接');
+    await this.client.publishAsync(this.root + '/signal/' + target, JSON.stringify(wire),
+      {qos:1, retain:false, properties:{messageExpiryInterval:30}});
   }
 
   subscribeToLobby() { this.client?.subscribe('darkmqtt/lobby/+'); }

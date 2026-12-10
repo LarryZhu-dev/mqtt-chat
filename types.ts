@@ -72,7 +72,7 @@ export interface RoomInfo {
 export interface PresencePayload {
   sessionId: string;
   joinedAt: number;
-  type: 'join' | 'leave' | 'heartbeat';
+  type: 'join' | 'leave' | 'heartbeat' | 'signal-offline';
   user: UserProfile;
   roomId: string;
 }

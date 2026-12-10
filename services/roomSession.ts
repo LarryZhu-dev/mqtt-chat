@@ -42,6 +42,8 @@ export class RoomSession {
   private maintenance?: ReturnType<typeof setInterval>;
   private connected = false;
   private subscribed = false;
+  private connectionGeneration = 0;
+  private rejoining = false;
   private retrySubscription?: ReturnType<typeof setTimeout>;
   private disposed = false;
   private configDenied = false;
@@ -83,7 +85,16 @@ export class RoomSession {
       }
     });
     this.mqtt.setCallbacks({
-      onConnectionChange:connected => { this.connected=connected; this.subscribed=false; clearTimeout(this.retrySubscription); events.connected(connected); },
+      onConnectionChange:connected => {
+        this.connectionGeneration++;
+        this.connected = connected;
+        this.subscribed = false;
+        clearTimeout(this.retrySubscription);
+        if (!connected) {
+          this.rejoining = true;
+          events.connected(false);
+        }
+      },
       onSignal:wire => { this.report(this.peers.receiveSignal(wire)); },
       onPresence:p => this.presence(p), onVote:v => this.vote.receive(v),
       onConfigUpdate:c => {
@@ -103,22 +114,30 @@ export class RoomSession {
     return {type,user:this.user,roomId:this.room.id,sessionId:this.sessionId,joinedAt:this.joinedAt};
   }
   async start() {
-    const will = await this.mqtt.makeWill(this.payload('leave'));
+    const will = await this.mqtt.makeWill(this.payload('signal-offline'));
     if (this.disposed) return;
-    this.mqtt.connect(() => this.report(this.subscribe()),will);
+    this.mqtt.connect(() => this.report(this.subscribe(this.connectionGeneration)),will);
     this.maintenance = setInterval(() => { this.chat.tick(); this.vote.tick(); },1000);
     this.heartbeat = setInterval(() => this.beat(),5000);
   }
-  private async subscribe() {
+  private async subscribe(generation: number) {
+    const current = () => !this.disposed && this.connected && generation === this.connectionGeneration;
     try {
       await this.mqtt.joinRoom();
-      if (this.disposed || !this.connected) return;
-      this.subscribed = true;
+      if (!current()) return;
       await this.mqtt.sendPresence(this.payload('join'));
+      if (!current()) return;
+      this.subscribed = true;
+      this.events.connected(true);
+      if (this.rejoining) {
+        this.rejoining = false;
+        for (const id of this.targets) this.peers.retry(id);
+      }
     } catch {
-      if (this.disposed || !this.connected) return;
-      this.events.error('房间订阅失败，请检查 Broker 的订阅权限。正在重试。');
-      this.retrySubscription = setTimeout(() => this.report(this.subscribe()), 10000);
+      if (!current()) return;
+      this.events.connected(false);
+      this.events.error('房间信令未就绪，请检查 Broker 的订阅与发布权限。正在重试。');
+      this.retrySubscription = setTimeout(() => this.report(this.subscribe(generation)), 10000);
     }
   }
   private presence(p: PresencePayload) {
@@ -127,8 +146,10 @@ export class RoomSession {
     const previous = this.sessions.get(id);
     if (previous && (p.joinedAt < previous.joinedAt ||
         (p.joinedAt === previous.joinedAt && previous.sessionId !== p.sessionId))) return;
-    if (p.type === 'leave') {
+    if (p.type === 'leave' || p.type === 'signal-offline') {
       if (this.users.get(id)?.sessionId !== p.sessionId) return;
+      // A broker will only establishes loss of signaling. Keep a live data path.
+      if (p.type === 'signal-offline' && this.peers.getConnection(id)?.connectionState === 'connected') return;
       this.users.delete(id); this.peers.removePeer(id,p.sessionId);
     } else {
       const fresh = this.users.get(id)?.sessionId !== p.sessionId;

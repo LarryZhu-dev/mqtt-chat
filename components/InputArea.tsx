@@ -1,23 +1,34 @@
 
 import React, { useState, useRef, useEffect } from 'react';
-import { Send, Image as ImageIcon, Smile, X } from 'lucide-react';
-import { compressImage } from '../utils/helpers';
+import { Send, Image as ImageIcon, Smile, Paperclip, X } from 'lucide-react';
+import { compressImageFile } from '../utils/helpers';
 import { EmojiPicker } from './EmojiPicker';
 
 interface InputAreaProps {
-  onSendMessage: (text: string, image?: string) => void;
+  onSendMessage: (text: string, image?: File) => boolean | void;
+  onSendFiles?: (files: File[]) => void;
   replyingTo: { id: string; content: string; username: string } | null;
   onCancelReply: () => void;
   insertText?: { text: string; id: number } | null;
 }
 
-export const InputArea: React.FC<InputAreaProps> = ({ onSendMessage, replyingTo, onCancelReply, insertText }) => {
+export const InputArea: React.FC<InputAreaProps> = ({ onSendMessage, onSendFiles, replyingTo, onCancelReply, insertText }) => {
   const [text, setText] = useState('');
-  const [pendingImage, setPendingImage] = useState<string | null>(null);
+  const [pendingImage, setPendingImage] = useState<File | null>(null);
+  const [previewUrl, setPreviewUrl] = useState('');
+  const [imageError, setImageError] = useState('');
+  const attachmentInput = useRef<HTMLInputElement>(null);
   const [showEmoji, setShowEmoji] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const textAreaRef = useRef<HTMLTextAreaElement>(null);
   
+  useEffect(() => {
+    if (!pendingImage) { setPreviewUrl(''); return; }
+    const url = URL.createObjectURL(pendingImage);
+    setPreviewUrl(url);
+    return () => URL.revokeObjectURL(url);
+  }, [pendingImage]);
+
   // Refs for click-outside detection
   const emojiPickerRef = useRef<HTMLDivElement>(null);
   const emojiButtonRef = useRef<HTMLButtonElement>(null);
@@ -65,14 +76,14 @@ export const InputArea: React.FC<InputAreaProps> = ({ onSendMessage, replyingTo,
 
   const handleSend = () => {
     if (!text.trim() && !pendingImage) return;
-    onSendMessage(text.trim(), pendingImage || undefined);
+    if (onSendMessage(text.trim(), pendingImage || undefined) === false) return;
     setText('');
     setPendingImage(null);
     setShowEmoji(false);
   };
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
-    if (e.key === 'Enter' && !e.shiftKey) {
+    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault();
       handleSend();
     }
@@ -86,10 +97,10 @@ export const InputArea: React.FC<InputAreaProps> = ({ onSendMessage, replyingTo,
         const blob = item.getAsFile();
         if (blob) {
           try {
-            const base64 = await compressImage(blob);
-            setPendingImage(base64);
+            setPendingImage(await compressImageFile(blob));
+            setImageError('');
           } catch (err) {
-            console.error("图片处理失败", err);
+            setImageError('无法处理这张图片，可使用附件发送原文件。');
           }
         }
       }
@@ -100,10 +111,10 @@ export const InputArea: React.FC<InputAreaProps> = ({ onSendMessage, replyingTo,
     const file = e.target.files?.[0];
     if (file) {
       try {
-        const base64 = await compressImage(file);
-        setPendingImage(base64);
+        setPendingImage(await compressImageFile(file));
+        setImageError('');
       } catch (err) {
-        console.error("图片上传失败", err);
+        setImageError('无法处理这张图片，可使用附件发送原文件。');
       }
     }
     if (fileInputRef.current) fileInputRef.current.value = '';
@@ -130,9 +141,10 @@ export const InputArea: React.FC<InputAreaProps> = ({ onSendMessage, replyingTo,
         )}
 
         {/* Pending Image Preview */}
-        {pendingImage && (
+        {imageError && <p role="alert">{imageError}</p>}
+        {pendingImage && previewUrl && (
             <div className="image-preview-wrapper animate-bounce-in">
-                <img src={pendingImage} alt="Preview" className="image-preview-img" />
+                <img src={previewUrl} alt="Preview" className="image-preview-img" />
                 <button 
                   onClick={() => setPendingImage(null)}
                   className="image-preview-close"
@@ -183,8 +195,19 @@ export const InputArea: React.FC<InputAreaProps> = ({ onSendMessage, replyingTo,
               onChange={handleImageUpload} 
           />
 
+          {onSendFiles && <>
+            <button type="button" className="btn-icon" title="发送文件" aria-label="发送文件"
+              onClick={() => attachmentInput.current?.click()}><Paperclip size={21}/></button>
+            <input type="file" multiple className="hidden" ref={attachmentInput} onChange={e => {
+              const files = Array.from(e.currentTarget.files ?? []);
+              e.currentTarget.value = '';
+              if (files.length) onSendFiles(files);
+            }}/>
+          </>}
+
           <div className="chat-textarea-container">
             <textarea
+              maxLength={8000}
               ref={textAreaRef}
               value={text}
               onChange={(e) => setText(e.target.value)}

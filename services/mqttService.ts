@@ -1,201 +1,150 @@
-
 import mqtt from 'mqtt';
-import { ChatMessage, PresencePayload, PublicRoomPayload, Reaction, RoomConfig, VotePayload, BrokerConfig } from '../types';
+import type { BrokerConfig, PresencePayload, PublicRoomPayload, RoomConfig, VotePayload } from '../types';
+import { brokerAddress } from './roomLinks';
+import { RoomControl } from './roomControl';
 
-// EMQX Public Broker Default
-const DEFAULT_BROKER_URL = 'wss://broker.emqx.io:8084/mqtt';
+const DEFAULT_BROKER = 'wss://broker.emqx.io:8084/mqtt';
+const validId = (id: unknown) => typeof id === 'string' && /^[\w-]{1,100}$/.test(id);
+type Callbacks = {
+  onSignal: (wire: unknown) => void;
+  onPresence: (presence: PresencePayload) => void;
+  onVote: (vote: VotePayload) => void;
+  onConfigUpdate: (config: RoomConfig) => void;
+  onRoomListUpdate: (room: PublicRoomPayload) => void;
+  onConnectionChange: (online: boolean) => void;
+  onError: (message: string) => void;
+};
 
 export class MqttService {
-  client: mqtt.MqttClient | null = null;
-  clientId: string;
-  brokerConfig: BrokerConfig | null;
-  callbacks: {
-    onMessage: (msg: ChatMessage) => void;
-    onPresence: (payload: PresencePayload) => void;
-    onReaction: (reaction: { targetId: string; reaction: Reaction }) => void;
-    onRoomListUpdate: (payload: PublicRoomPayload) => void;
-    onConnectionChange: (connected: boolean) => void;
-    onConfigUpdate: (config: RoomConfig) => void;
-    onVote: (payload: VotePayload) => void;
-  };
+  private client?: mqtt.MqttClient;
+  private callbacks: Partial<Callbacks> = {};
+  private root = '';
+  private control = new RoomControl('');
+  private readChain = Promise.resolve();
+  private disposed = false;
+  private pendingReads = 0;
+  constructor(readonly clientId: string, private broker?: BrokerConfig | null) {}
 
-  constructor(clientId: string, brokerConfig: BrokerConfig | null = null) {
-    this.clientId = clientId;
-    this.brokerConfig = brokerConfig;
-    this.callbacks = {
-      onMessage: () => {},
-      onPresence: () => {},
-      onReaction: () => {},
-      onRoomListUpdate: () => {},
-      onConnectionChange: () => {},
-      onConfigUpdate: () => {},
-      onVote: () => {},
-    };
-  }
+  setCallbacks(callbacks: Partial<Callbacks>) { this.callbacks = callbacks; }
 
-  connect(onConnected: () => void, lwtOptions?: { topic: string, payload: string }) {
-    const url = this.brokerConfig 
-      ? `wss://${this.brokerConfig.host}:${this.brokerConfig.port}${this.brokerConfig.path.startsWith('/') ? '' : '/'}${this.brokerConfig.path}`
-      : DEFAULT_BROKER_URL;
-
-    console.log(`Connecting to ${url} as ${this.clientId}`);
-    
-    const options: mqtt.IClientOptions = {
-      clientId: this.clientId,
-      clean: true,
-      keepalive: 60,
-      protocolVersion: 5, 
-      properties: {
-        sessionExpiryInterval: 60,
-      }
-    };
-
-    if (this.brokerConfig?.username) {
-        options.username = this.brokerConfig.username;
-    }
-    if (this.brokerConfig?.password) {
-        options.password = this.brokerConfig.password;
-    }
-
-    // If LWT is provided
-    if (lwtOptions) {
-        options.will = {
-            topic: lwtOptions.topic,
-            payload: lwtOptions.payload,
-            qos: 0,
-            retain: false
-        };
-    }
-
-    this.client = mqtt.connect(url, options);
-
+  connect(onConnected: () => void, will?: {topic: string, payload: string}) {
+    if (this.disposed) return;
+    this.client = mqtt.connect(this.broker ? brokerAddress(this.broker) : DEFAULT_BROKER, {
+      clientId: this.root ? crypto.randomUUID() : this.clientId, clean: true, keepalive: 30, protocolVersion: 5,
+      connectTimeout: 10000, reconnectPeriod: 2000, resubscribe: false, queueQoSZero: false,
+      username: this.broker?.username || undefined, password: this.broker?.password || undefined,
+      properties: {sessionExpiryInterval: 0, maximumPacketSize: 320 * 1024},
+      will: will && {...will, qos: 0, retain: false}
+    });
     this.client.on('connect', () => {
-      console.log('MQTT Connected');
-      this.callbacks.onConnectionChange(true);
+      if (this.disposed) return;
+      this.callbacks.onConnectionChange?.(true);
       onConnected();
     });
-
-    this.client.on('error', (err) => {
-      console.error('MQTT Error:', err);
-      this.callbacks.onConnectionChange(false);
+    this.client.on('close', () => this.callbacks.onConnectionChange?.(false));
+    this.client.on('error', error => {
+      const code = Number((error as Error & {code?:number}).code);
+      this.callbacks.onError?.([4,5,134,135].includes(code)
+        ? 'Broker 拒绝认证，请检查用户名、密码和访问权限'
+        : 'MQTT 连接失败，请检查 Broker 地址、凭据或网络');
     });
-
-    this.client.on('offline', () => {
-      this.callbacks.onConnectionChange(false);
-    });
-
     this.client.on('message', (topic, payload, packet) => {
-      try {
-        if (payload.length === 0) {
-            if (topic.startsWith('darkmqtt/lobby/')) {
-                const roomId = topic.split('/').pop();
-                if (roomId) this.callbacks.onRoomListUpdate({ roomId, topicName: '', userCount: 0 });
-            }
-            return;
+      if (payload.length > 320 * 1024 || this.disposed || this.pendingReads >= 256) return;
+      const isSignal = topic === this.root + '/signal/' + this.clientId;
+      if (packet.retain && (isSignal || topic.endsWith('/presence') || topic.endsWith('/vote'))) return;
+      this.pendingReads++;
+      this.readChain = this.readChain.then(async () => {
+        if (this.disposed) return;
+        if (/^darkmqtt\/lobby\/[a-z\d]{1,32}$/i.test(topic)) {
+          const roomId = topic.split('/')[2];
+          const data = payload.length ? JSON.parse(payload.toString()) : {roomId, topicName:'', userCount:0};
+          if (data.roomId === roomId && typeof data.topicName === 'string' && Number.isInteger(data.userCount)) this.callbacks.onRoomListUpdate?.(data);
+          return;
         }
-
-        const data = JSON.parse(payload.toString());
-        
-        if (topic.includes('/messages')) {
-            this.callbacks.onMessage(data);
-        } else if (topic.includes('/presence')) {
-            this.callbacks.onPresence(data);
-        } else if (topic.includes('/reactions')) {
-            this.callbacks.onReaction(data);
-        } else if (topic.includes('/config')) {
-            this.callbacks.onConfigUpdate(data);
-        } else if (topic.includes('/vote')) {
-            this.callbacks.onVote(data);
-        } else if (topic.startsWith('darkmqtt/lobby/')) {
-            this.callbacks.onRoomListUpdate(data);
+        if (!this.root || !topic.startsWith(this.root + '/')) return;
+        const wire = JSON.parse(payload.toString());
+        if (isSignal) { this.callbacks.onSignal?.(wire); return; }
+        let data;
+        try { data = await this.control.open(topic, wire); }
+        catch {
+          if (topic === this.root + '/config') this.callbacks.onError?.('房间密钥不匹配，请使用完整邀请链接');
+          return;
         }
-
-      } catch (e) {
-        console.warn('Failed to parse MQTT message', e);
-      }
+        if (this.disposed || !data) return;
+        if (topic === this.root + '/presence' && this.root.endsWith('/' + data.roomId) &&
+            ['join','leave','heartbeat'].includes(data.type) && validId(data.sessionId) && Number.isFinite(data.joinedAt) &&
+            validId(data.user?.clientId) && typeof data.user.username === 'string' && data.user.username.length <= 128 &&
+            (data.user.avatarBase64 == null || typeof data.user.avatarBase64 === 'string') &&
+            (data.user.avatarColor == null || typeof data.user.avatarColor === 'string')) this.callbacks.onPresence?.(data);
+        if (topic === this.root + '/config' && typeof data.isPublic === 'boolean' && typeof data.topicName === 'string' &&
+            typeof data.createdBy === 'string' && Number.isFinite(data.createdAt)) this.callbacks.onConfigUpdate?.(data);
+        if (topic === this.root + '/vote' && data.action === 'toggle_privacy' && validId(data.voteId) &&
+            Number.isFinite(data.timestamp) && Math.abs(Date.now()-data.timestamp) <= 70000) this.callbacks.onVote?.(data);
+      }).catch(() => {}).finally(() => { this.pendingReads--; });
     });
   }
 
-  joinRoom(roomId: string) {
-    if (!this.client) return;
-    
-    const root = `darkmqtt/room/${roomId}`;
-    this.client.subscribe(`${root}/messages`);
-    this.client.subscribe(`${root}/presence`);
-    this.client.subscribe(`${root}/reactions`);
-    this.client.subscribe(`${root}/config`);
-    this.client.subscribe(`${root}/vote`);
+  configureRoom(roomId: string, secret?: string) {
+    this.root = 'darkmqtt/room/' + roomId;
+    this.control = new RoomControl(roomId, secret);
   }
 
-  leaveRoom(roomId: string) {
-      if (!this.client) return;
-      const root = `darkmqtt/room/${roomId}`;
-      this.client.unsubscribe(`${root}/messages`);
-      this.client.unsubscribe(`${root}/presence`);
-      this.client.unsubscribe(`${root}/reactions`);
-      this.client.unsubscribe(`${root}/config`);
-      this.client.unsubscribe(`${root}/vote`);
+  makeWill(payload: PresencePayload) {
+    const topic = this.root + '/presence';
+    return this.control.seal(topic, payload).then(wire => ({topic, payload:wire}));
   }
 
-  publishRoomConfig(roomId: string, config: RoomConfig) {
-      if (!this.client) return;
-      this.client.publish(`darkmqtt/room/${roomId}/config`, JSON.stringify(config), { retain: true });
+  async joinRoom() {
+    if (!this.client?.connected) throw new Error('MQTT 尚未连接');
+    const topics = ['presence','config','vote','signal/' + this.clientId].map(s => this.root + '/' + s);
+    const grants = await this.client.subscribeAsync(topics, {qos:1});
+    if (!grants.length || grants.some(g => g.qos > 2)) throw new Error('Broker 拒绝订阅房间');
   }
 
-  sendVote(roomId: string, payload: VotePayload) {
-      if (!this.client) return;
-      this.client.publish(`darkmqtt/room/${roomId}/vote`, JSON.stringify(payload));
+  private async publishControl(suffix: string, payload: object, retain = false) {
+    const topic = this.root + '/' + suffix;
+    const data = await this.control.seal(topic, payload);
+    if (!this.client?.connected || this.disposed) return;
+    await this.client.publishAsync(topic, data, {retain, qos:1, properties:retain ? {} : {messageExpiryInterval:60}});
+  }
+  sendPresence(payload: PresencePayload) { return this.publishControl('presence', payload); }
+  publishRoomConfig(config: RoomConfig) { return this.publishControl('config', config, true); }
+  sendVote(payload: VotePayload) { return this.publishControl('vote', payload); }
+
+  sendSignal(target: string, wire: unknown) {
+    if (validId(target) && this.client?.connected)
+      this.client.publish(this.root + '/signal/' + target, JSON.stringify(wire),
+        {qos:1, retain:false, properties:{messageExpiryInterval:30}});
   }
 
-  subscribeToLobby() {
-      if (!this.client) return;
-      this.client.subscribe('darkmqtt/lobby/+');
-  }
-  
-  unsubscribeLobby() {
-    if (!this.client) return;
-    this.client.unsubscribe('darkmqtt/lobby/+');
-  }
-
-  sendMessage(roomId: string, message: ChatMessage) {
-    if (!this.client) return;
-    this.client.publish(`darkmqtt/room/${roomId}/messages`, JSON.stringify(message));
-  }
-
-  sendPresence(roomId: string, payload: PresencePayload) {
-      if (!this.client) return;
-      this.client.publish(`darkmqtt/room/${roomId}/presence`, JSON.stringify(payload));
-  }
-
-  sendReaction(roomId: string, targetId: string, reaction: Reaction) {
-      if (!this.client) return;
-      this.client.publish(`darkmqtt/room/${roomId}/reactions`, JSON.stringify({ targetId, reaction }));
-  }
-
+  subscribeToLobby() { this.client?.subscribe('darkmqtt/lobby/+'); }
   updatePublicRoomListing(roomId: string, topicName: string, userCount: number) {
-      if (!this.client) return;
-      const payload: PublicRoomPayload = { roomId, topicName, userCount };
-      
-      this.client.publish(`darkmqtt/lobby/${roomId}`, JSON.stringify(payload), { 
-          retain: true,
-          properties: {
-              messageExpiryInterval: 15 // seconds. Requires MQTT 5.0
-          }
-      });
+    this.client?.publish('darkmqtt/lobby/' + roomId, JSON.stringify({roomId, topicName, userCount}), {retain:true, properties:{messageExpiryInterval:15}});
   }
+  clearPublicRoomListing(roomId: string) { this.client?.publish('darkmqtt/lobby/' + roomId, '', {retain:true}); }
+  disconnect(force = false) {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.callbacks = {};
+    this.client?.end(force || !this.client.connected);
+  }
+}
 
-  clearPublicRoomListing(roomId: string) {
-      if (!this.client) return;
-      this.client.publish(`darkmqtt/lobby/${roomId}`, '', { retain: true });
-  }
 
-  setCallbacks(callbacks: typeof this.callbacks) {
-    this.callbacks = callbacks;
-  }
-
-  disconnect() {
-    if (this.client) {
-      this.client.end();
-    }
-  }
+export function testBroker(config: BrokerConfig, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const probe = new MqttService('probe_' + crypto.randomUUID(),config);
+    const finish = (error?: string) => {
+      clearTimeout(timeout);
+      signal.removeEventListener('abort',abort);
+      probe.disconnect(true);
+      if (error) reject(new Error(error)); else resolve();
+    };
+    const abort = () => finish('已取消连接测试');
+    const timeout = setTimeout(() => finish('连接超时，请检查 Broker 地址或网络'),10000);
+    signal.addEventListener('abort',abort,{once:true});
+    probe.setCallbacks({onError:finish});
+    if (signal.aborted) { abort(); return; }
+    try { probe.connect(() => finish()); } catch { finish('Broker 地址或路径无效'); }
+  });
 }

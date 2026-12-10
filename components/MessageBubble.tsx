@@ -9,6 +9,7 @@ interface MessageBubbleProps {
   senderProfile?: UserProfile; // Resolved profile
   currentUsername: string;
   onReply: (msg: ChatMessage) => void;
+  onRetry: (id:string) => void;
   onReact: (msgId: string, emoji: string) => void;
   onDeleteLocal: (msgId: string) => void;
   onScrollToMessage: (id: string) => void;
@@ -24,7 +25,7 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
     isMe, 
     senderProfile,
     currentUsername,
-    onReact,
+    onReact, onRetry,
     onScrollToMessage,
     onContextMenu,
     onMention,
@@ -115,9 +116,10 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                     </div>
                  )}
 
+                 {!message.imageUrl && (message.type === 'image' || message.type === 'mixed') && <span>图片附件 · 请在传输卡片中接收</span>}
                  {/* Content */}
                  {message.type === 'text' && <p style={{ whiteSpace: 'pre-wrap', margin: 0 }}>{message.content}</p>}
-                 {message.type === 'image' && (
+                 {message.type === 'image' && message.imageUrl && (
                      <div style={{ borderRadius: '8px', overflow: 'hidden', margin: '4px 0' }}>
                         <img 
                             src={message.imageUrl} 
@@ -130,7 +132,7 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                  {message.type === 'mixed' && (
                      <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
                          <div style={{ borderRadius: '8px', overflow: 'hidden' }}>
-                            <img 
+                            <img hidden={!message.imageUrl}
                                 src={message.imageUrl} 
                                 alt="Content" 
                                 style={{ maxHeight: '300px', maxWidth: '100%', objectFit: 'contain', cursor: 'pointer', display: 'block' }} 
@@ -185,6 +187,7 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
             
             {/* Timestamp */}
             <span className="msg-timestamp">
+                {isMe && message.delivery && <>{({waiting:'等待连接',sending:'发送中',sent:'已发送',delivered:'已送达',failed:'发送失败'})[message.delivery]} {message.delivery === 'failed' && <button onClick={()=>onRetry(message.id)}>重试</button>} · </>}
                 {new Date(message.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
             </span>
         </div>

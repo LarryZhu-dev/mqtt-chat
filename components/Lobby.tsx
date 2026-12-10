@@ -3,7 +3,8 @@ import React, { useEffect, useState, useRef } from 'react';
 import { UserProfile, RoomInfo, BrokerConfig } from '../types';
 import { generateUUID, compressImage, generateShortId, generateRandomUsername, generateAvatarFromSeed, getStoredBroker, saveBroker, deleteBroker } from '../utils/helpers';
 import { Users, Lock, Globe, LogIn, Upload, ShieldAlert, Info, Hash, RefreshCw, Shuffle, Edit2, Server, X, Check, Activity, Github, Key } from 'lucide-react';
-import { MqttService } from '../services/mqttService';
+import { testBroker } from '../services/mqttService';
+import { brokerAddress, readInvite, newRoomSecret } from '../services/roomLinks';
 import clsx from 'clsx';
 
 interface LobbyProps {
@@ -43,6 +44,8 @@ export const Lobby: React.FC<LobbyProps> = ({ initialUser, onJoin, publicRooms, 
       password: ''
   });
 
+  const probe = useRef<AbortController>();
+  useEffect(() => () => probe.current?.abort(), []);
   const [isTesting, setIsTesting] = useState(false);
   const [testResult, setTestResult] = useState<'success' | 'fail' | null>(null);
   const [testError, setTestError] = useState('');
@@ -74,7 +77,7 @@ export const Lobby: React.FC<LobbyProps> = ({ initialUser, onJoin, publicRooms, 
          
          // Check if we have matching saved credentials
          const stored = getStoredBroker();
-         if (stored && stored.host === urlBroker.host && stored.port === urlBroker.port) {
+         if (stored && brokerAddress(stored) === brokerAddress(urlBroker)) {
              setUrlBrokerAuthForm({
                  username: stored.username || '',
                  password: stored.password || ''
@@ -127,64 +130,38 @@ export const Lobby: React.FC<LobbyProps> = ({ initialUser, onJoin, publicRooms, 
     }
   };
 
-  const handleTestBroker = () => {
-      setIsTesting(true); setTestResult(null);
-      const testClient = new MqttService(`test_${generateShortId(4)}`, brokerForm);
-      let timeout = setTimeout(() => { testClient.disconnect(); setTestResult('fail'); setIsTesting(false); }, 10000);
-      testClient.connect(() => { clearTimeout(timeout); testClient.disconnect(); setTestResult('success'); setIsTesting(false); });
+  const verifyBroker = async (config: BrokerConfig) => {
+    probe.current?.abort();
+    const operation = new AbortController();
+    probe.current = operation;
+    setIsTesting(true); setTestResult(null); setTestError('');
+    try {
+      await testBroker(config,operation.signal);
+      if (operation.signal.aborted) return false;
+      setTestResult('success');
+      return true;
+    } catch (error) {
+      if (!operation.signal.aborted) {
+        setTestResult('fail'); setTestError((error as Error).message);
+      }
+      return false;
+    } finally { if (!operation.signal.aborted) setIsTesting(false); }
   };
+  const handleTestBroker = () => verifyBroker(brokerForm);
 
-  const handleJoinWithUrlBroker = () => {
-      if (!urlBroker) return;
-      setIsTesting(true); setTestResult(null); setTestError('');
-      
-      const fullConfig: BrokerConfig = {
-          ...urlBroker,
-          username: urlBrokerAuthForm.username,
-          password: urlBrokerAuthForm.password
-      };
-
-      const testClient = new MqttService(`test_${generateShortId(4)}`, fullConfig);
-      let timeout = setTimeout(() => { 
-          testClient.disconnect(); 
-          setTestResult('fail'); 
-          setTestError('连接超时，请检查配置或网络状态');
-          setIsTesting(false); 
-      }, 10000);
-
-      testClient.connect(() => { 
-          clearTimeout(timeout); 
-          testClient.disconnect(); 
-          setTestResult('success'); 
-          setIsTesting(false);
-          
-          // Save successful config for future use
-          saveBroker(fullConfig);
-          setSavedBroker(fullConfig);
-          
-          // If successful, immediately join the room
-          setTimeout(() => {
-              setShowUrlBrokerAuth(false);
-              const cleanRoomId = roomIdInput.replace(/[^a-zA-Z0-9]/g, '');
-              const user: UserProfile = { 
-                  clientId: initialUser?.clientId || `web_${generateUUID()}`, 
-                  username: username.trim() || 'Anonymous', 
-                  avatarBase64: avatar, 
-                  avatarColor: avatarColor, 
-                  vipCode: initialUser?.vipCode 
-              };
-              const room: RoomInfo = { 
-                  id: cleanRoomId, 
-                  topicName: topicInput.trim() || cleanRoomId, 
-                  isPublic: false, 
-                  onlineCount: 0, 
-                  lastActivity: Date.now(), 
-                  isCustom: true, 
-                  customBroker: fullConfig 
-              };
-              onJoin(user, room, { saveUsername: isCustomUsername, saveAvatar: isCustomAvatar });
-          }, 500);
-      });
+  const handleJoinWithUrlBroker = async () => {
+    if (!urlBroker) return;
+    const config = {...urlBroker,username:urlBrokerAuthForm.username,password:urlBrokerAuthForm.password};
+    if (!await verifyBroker(config)) return;
+    saveBroker(config);
+    setSavedBroker(config);
+    const invite = readInvite(new URL(location.href));
+    if (!invite) return;
+    const user = {clientId:initialUser!.clientId,username:username.trim() || generateRandomUsername(),
+      avatarBase64:avatar,avatarColor,vipCode:initialUser?.vipCode};
+    onJoin(user,{id:invite.roomId,topicName:topicInput.trim() || invite.roomId,isPublic:!invite.secret,
+      secret:invite.secret,onlineCount:0,lastActivity:Date.now(),isCustom:true,customBroker:config},
+      {saveUsername:isCustomUsername,saveAvatar:isCustomAvatar});
   };
 
   const handleCancelUrlAuth = () => {
@@ -215,23 +192,13 @@ export const Lobby: React.FC<LobbyProps> = ({ initialUser, onJoin, publicRooms, 
         if (roomType === 2 && urlBroker) {
             // If we are using a URL broker, combine with any credentials we entered/saved
             const stored = getStoredBroker();
-            if (stored && stored.host === urlBroker.host) {
+            if (stored && brokerAddress(stored) === brokerAddress(urlBroker)) {
                 finalBroker = stored;
             }
         }
 
-        const room: RoomInfo = { id: cleanRoomId, topicName: topicInput.trim() || cleanRoomId, isPublic: roomType === 1, onlineCount: 0, lastActivity: Date.now(), isCustom: roomType === 2, customBroker: finalBroker };
+        const room: RoomInfo = { secret: newRoomSecret(roomType === 1), id: cleanRoomId, topicName: topicInput.trim() || cleanRoomId, isPublic: roomType === 1, onlineCount: 0, lastActivity: Date.now(), isCustom: roomType === 2, customBroker: finalBroker };
         
-        const newUrl = new URL(window.location.href);
-        newUrl.searchParams.set('room', cleanRoomId);
-        if (roomType === 2 && finalBroker) {
-            const { password, ...safeBroker } = finalBroker;
-            newUrl.searchParams.set('b', btoa(JSON.stringify(safeBroker)));
-        } else {
-            newUrl.searchParams.delete('b');
-        }
-        
-        window.history.pushState({}, '', newUrl);
         onJoin(user, room, { saveUsername: isCustomUsername, saveAvatar: isCustomAvatar });
     }, 400);
   };
@@ -292,7 +259,7 @@ export const Lobby: React.FC<LobbyProps> = ({ initialUser, onJoin, publicRooms, 
                   <input ref={fileInputRef} type="file" className="hidden" accept="image/*" onChange={handleAvatarChange} />
                 </div>
                 <div className="flex-1 relative">
-                  <input type="text" value={username} onChange={(e) => { setUsername(e.target.value); setIsCustomUsername(true); }} placeholder="给自己起个昵称..." className="styled-input" style={{ paddingRight: '40px' }} />
+                  <input type="text" maxLength={80} value={username} onChange={(e) => { setUsername(e.target.value); setIsCustomUsername(true); }} placeholder="给自己起个昵称..." className="styled-input" style={{ paddingRight: '40px' }} />
                   <button type="button" onClick={handleRefreshUsername} className="btn-icon" style={{ position: 'absolute', right: '8px', top: '50%', transform: 'translateY(-50%)' }} title="随机名字"><RefreshCw size={16} /></button>
                 </div>
               </div>
@@ -354,7 +321,7 @@ export const Lobby: React.FC<LobbyProps> = ({ initialUser, onJoin, publicRooms, 
         <div className={clsx("lobby-card", isJoining ? "animate-panel-bl-out" : "animate-panel-bl-in")}>
             <h3 style={{ fontWeight: 'bold', display: 'flex', alignItems: 'center', gap: '8px', fontSize: '0.9rem', margin: '0 0 12px 0', color: 'var(--text-secondary)' }}><ShieldAlert size={18} /> 隐私提示</h3>
             <p style={{ fontSize: '13px', color: 'var(--text-muted)', lineHeight: 1.6, margin: 0 }}>
-               推荐使用自定义 Broker。公开房间和私密房间都将经过 EMQX 公共服务器。公开房间展示在列表，私密房间不展示，但知道 ID 的人仍可进入。
+               私密房间需要完整邀请链接，链接持有人可参与信令协商。公开房间允许任何人加入。P2P 直连时，通信双方可能获知彼此的网络地址。
             </p>
         </div>
 
@@ -362,7 +329,7 @@ export const Lobby: React.FC<LobbyProps> = ({ initialUser, onJoin, publicRooms, 
         <div className={clsx("lobby-card", isJoining ? "animate-panel-br-out" : "animate-panel-br-in")}>
             <h3 style={{ fontWeight: 'bold', display: 'flex', alignItems: 'center', gap: '8px', fontSize: '0.9rem', margin: '0 0 12px 0', color: 'var(--text-secondary)' }}><Info size={18} /> 免责声明</h3>
             <p style={{ fontSize: '12px', color: 'rgba(154, 160, 166, 0.7)', lineHeight: 1.5, margin: 0 }}>
-                本平台仅提供 MQTT 客户端。用户信息均保存在本地存储，本系统不保存任何信息。用户发表言论不代表本平台观点。代码完全开源。
+                文字、附件和通话使用 WebRTC。MQTT Broker 参与房间发现和连接协商。昵称由用户自行填写，无法证明真实身份。
             </p>
             <div style={{ marginTop: '12px', display: 'flex', alignItems: 'center', gap: '8px', opacity: 0.5 }}>
                <Github size={14} /> <span style={{ fontSize: '10px' }}>Open Source</span>
@@ -440,7 +407,7 @@ export const Lobby: React.FC<LobbyProps> = ({ initialUser, onJoin, publicRooms, 
                           </div>
                           <input type="text" placeholder="Path (/mqtt)" className="styled-input" value={brokerForm.path} onChange={e => setBrokerForm({...brokerForm, path: e.target.value})} />
                       </div>
-                      {testResult && (<div style={{ marginTop: '16px', color: testResult === 'success' ? '#81c995' : '#ef5350', fontSize: '14px' }}>{testResult === 'success' ? '连接成功！' : '连接失败。'}</div>)}
+                      {testResult && (<div style={{ marginTop: '16px', color: testResult === 'success' ? '#81c995' : '#ef5350', fontSize: '14px' }}>{testResult === 'success' ? '连接成功！' : testError}</div>)}
                   </div>
                   <div style={{ padding: '24px', backgroundColor: 'var(--bg-hover)', display: 'flex', gap: '12px', justifyContent: 'flex-end' }}>
                       <button onClick={handleTestBroker} disabled={isTesting || !isBrokerFormValid} className="btn-primary" style={{ backgroundColor: 'var(--bg-input)', color: 'white' }}>{isTesting ? '测试中...' : '测试'}</button>

@@ -2,8 +2,9 @@ import React, { useState, useEffect } from 'react';
 import { Lobby } from './components/Lobby';
 import { ChatRoom } from './components/ChatRoom';
 import { UserProfile, RoomInfo, PublicRoomPayload, BrokerConfig } from './types';
-import { getStoredUser, saveUser, generateUUID, generateRandomUsername, getStoredBroker } from './utils/helpers';
+import { getStoredUser, saveUser, generateRandomUsername, generateAvatarFromSeed, getStoredBroker } from './utils/helpers';
 import { MqttService } from './services/mqttService';
+import { brokerAddress, readInvite, roomUrl, tabClientId } from './services/roomLinks';
 import { Crown, Check, X } from 'lucide-react';
 
 const App: React.FC = () => {
@@ -12,17 +13,23 @@ const App: React.FC = () => {
   const [publicRooms, setPublicRooms] = useState<RoomInfo[]>([]);
   const [urlBroker, setUrlBroker] = useState<BrokerConfig | null>(null);
   
+  const [inviteError, setInviteError] = useState('');
   const [showVipInput, setShowVipInput] = useState(false);
   const [vipInputVal, setVipInputVal] = useState('');
   const [savedVipCode, setSavedVipCode] = useState<string | undefined>(undefined);
 
   useEffect(() => {
-    const sessionClientId = `web_${generateUUID()}`;
+    if (!window.isSecureContext || !window.crypto?.subtle || !window.RTCPeerConnection) {
+      setInviteError('此设备需要支持 WebRTC 的浏览器，并通过 HTTPS 或 localhost 访问。');
+      return;
+    }
+    const sessionClientId = tabClientId();
     const stored = getStoredUser();
     const storedBroker = getStoredBroker();
-    const params = new URLSearchParams(window.location.search);
-    const roomParam = params.get('room');
-    const brokerParam = params.get('b');
+    let invite;
+    try { invite = readInvite(new URL(location.href)); }
+    catch { setInviteError('邀请链接无效，请向房间成员重新获取完整链接。'); return; }
+    const roomParam = invite?.roomId;
 
     let initUsername = stored?.username || '';
     if (!initUsername && roomParam) {
@@ -32,22 +39,14 @@ const App: React.FC = () => {
     const user: UserProfile = {
         clientId: sessionClientId,
         username: initUsername,
-        avatarBase64: stored?.avatarBase64 || null,
+        avatarBase64: stored?.avatarBase64 || (initUsername ? generateAvatarFromSeed(initUsername).base64 : null),
         avatarColor: stored?.avatarColor,
         vipCode: undefined
     };
     setCurrentUser(user);
 
-    // Process Broker URL Param
-    let brokerFromUrl: BrokerConfig | null = null;
-    if (brokerParam) {
-        try {
-            brokerFromUrl = JSON.parse(atob(brokerParam));
-            setUrlBroker(brokerFromUrl);
-        } catch (e) {
-            console.error("Failed to parse broker from URL", e);
-        }
-    }
+    const brokerFromUrl = invite?.broker;
+    if (brokerFromUrl) setUrlBroker(brokerFromUrl);
 
     if (roomParam) {
         const roomId = roomParam.replace(/[^a-zA-Z0-9]/g, '').substring(0, 32);
@@ -57,8 +56,7 @@ const App: React.FC = () => {
 
             // Requirement: If it's a custom broker and we have stored matching credentials, reuse them.
             if (brokerFromUrl && storedBroker && 
-                storedBroker.host === brokerFromUrl.host && 
-                storedBroker.port === brokerFromUrl.port &&
+                brokerAddress(storedBroker) === brokerAddress(brokerFromUrl) &&
                 storedBroker.username) {
                 finalBroker = { ...brokerFromUrl, username: storedBroker.username, password: storedBroker.password };
                 shouldAutoJoin = true; // Credentials found, we can attempt auto-join
@@ -67,7 +65,8 @@ const App: React.FC = () => {
             const room: RoomInfo = {
                 id: roomId,
                 topicName: roomId,
-                isPublic: false,
+                isPublic: !invite?.secret,
+                secret: invite?.secret,
                 onlineCount: 0,
                 lastActivity: Date.now(),
                 isCustom: !!brokerFromUrl,
@@ -105,9 +104,7 @@ const App: React.FC = () => {
             }
         },
         onConnectionChange: () => {},
-        onMessage: () => {},
         onPresence: () => {},
-        onReaction: () => {},
         onConfigUpdate: () => {},
         onVote: () => {}
     });
@@ -116,7 +113,9 @@ const App: React.FC = () => {
         lobbyClient.subscribeToLobby();
     });
 
+    const prune = setInterval(() => setPublicRooms(list => list.filter(room => Date.now()-room.lastActivity < 20000)),5000);
     return () => {
+        clearInterval(prune);
         lobbyClient.disconnect();
     };
   }, []);
@@ -155,6 +154,7 @@ const App: React.FC = () => {
     });
     const finalUser = { ...user, vipCode: savedVipCode };
     setCurrentUser(finalUser);
+    history.replaceState({}, '', roomUrl(room));
     setCurrentRoom(room);
   };
 
@@ -164,6 +164,8 @@ const App: React.FC = () => {
     window.history.pushState({}, '', window.location.pathname);
   };
 
+  if (inviteError) return <main className="lobby-container"><section className="lobby-card"><h1>无法进入房间</h1><p>{inviteError}</p><a href={location.pathname}>返回大厅</a></section></main>;
+  if (!currentUser) return <main className="lobby-container" aria-busy="true">正在打开大厅…</main>;
   return (
     <>
         {currentRoom && currentUser ? (

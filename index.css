@@ -567,3 +567,16 @@ body {
 /* Custom Scrollbar Helper */
 .custom-scrollbar::-webkit-scrollbar { width: 6px; }
 .custom-scrollbar::-webkit-scrollbar-thumb { background: #5f6368; border-radius: 10px; }
+
+.chat-layout { height: 100dvh; }
+.room-tools { display:flex; align-items:center; flex-wrap:wrap; gap:8px; padding:6px 16px; border-bottom:1px solid var(--bg-hover); }
+.room-tools .network-button { width:auto; height:auto; border-radius:24px; padding:7px 12px; gap:7px; font-size:13px; background:var(--bg-input); }
+.room-notice { display:flex; justify-content:space-between; align-items:center; padding:6px 16px; color:#fdd835; font-size:13px; }
+.network-panel { padding:20px; gap:12px; overflow:auto; max-height:85dvh; }
+.network-panel p,.network-panel small { color:var(--text-secondary); font-size:13px; }
+.network-panel form,.network-panel label,.peer-route { display:grid; gap:6px; }
+.network-panel form { margin-top:12px; gap:12px; }
+.peer-route { padding:10px; border-radius:10px; background:var(--bg-input); font-size:13px; }
+.network-panel summary,.peer-route button { cursor:pointer; color:var(--accent); }
+.message-area { min-height:0; }
+@media(max-width:600px) { .room-tools { padding:4px 8px; gap:4px; } }

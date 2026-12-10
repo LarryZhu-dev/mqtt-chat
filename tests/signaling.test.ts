@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { SignalCodec, createInviteSecret, isInviteSecret, validSignal, type Signal, SIGNAL_TTL_MS } from '../services/signalingService.ts';
+import { SignalCodec, createInviteSecret, isInviteSecret, signalIsFresh, validSignalEnvelope, type Signal, SIGNAL_TTL_MS } from '../services/signalingService.ts';
 
 const instant = Date.now();
 const signal: Signal = {
@@ -27,7 +27,7 @@ test('private signals authenticate the room, secret, and complete envelope; fres
 test('public signals are readable and enforce TTL, version, addressing, session and data limits', async () => {
   const codec = new SignalCodec('blue');
   assert.deepEqual(await codec.open(await codec.seal(signal)), signal);
-  const valid = (v: unknown) => validSignal(v, 'blue', 'bob', 'b', instant);
+  const valid = (v: unknown) => validSignalEnvelope(v, 'blue', 'bob', 'b') && signalIsFresh(v,instant);
   assert.ok(valid(signal));
   for (const changes of [
     { protocolVersion: 0 }, { fromClientId: 'bob' }, { fromClientId: '+/other' },

@@ -3,7 +3,7 @@ export const SIGNAL_WIRE_LIMIT = 128 * 1024;
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder('utf-8', { fatal: true });
 
-export type SignalType = 'offer' | 'answer' | 'candidate' | 'ice-restart' | 'leave' | 'status';
+export type SignalType = 'offer' | 'answer' | 'candidate' | 'ice-restart' | 'leave' | 'status' | 'clock-request' | 'clock-response';
 export interface Signal {
   protocolVersion: 1;
   roomId: string;
@@ -42,17 +42,24 @@ async function roomKey(roomId: string, secret: string) {
   }, key, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
 }
 
-export function validSignal(v: unknown, room: string, target: string, session: string, now = Date.now()): v is Signal {
+export function signalIsFresh(signal: Signal, now: number): boolean {
+  return signal.timestamp <= now + 5000 && signal.expiresAt > now;
+}
+
+export function validSignalEnvelope(v: unknown, room: string, target: string, session: string): v is Signal {
   if (!isRecord(v) || !isRecord(v.payload) || v.protocolVersion !== 1 || v.roomId !== room ||
       v.toClientId !== target || v.toSessionId !== session || v.fromClientId === target ||
       !isPeerId(v.fromClientId) || !isSessionId(v.sessionId) || !isPeerId(v.messageId) ||
       typeof v.connectionId !== 'string' || !/^\w[\w.-]{0,180}$/.test(v.connectionId) ||
       typeof v.timestamp !== 'number' || !Number.isSafeInteger(v.timestamp) ||
       typeof v.expiresAt !== 'number' || !Number.isSafeInteger(v.expiresAt) ||
-      v.timestamp > now + 5000 || v.expiresAt <= now || v.expiresAt <= v.timestamp ||
+      v.expiresAt <= v.timestamp ||
       v.expiresAt - v.timestamp > SIGNAL_TTL_MS) return false;
   const p = v.payload;
   switch (v.type) {
+    case 'clock-request':
+    case 'clock-response':
+      return typeof p.nonce === 'string' && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(p.nonce);
     case 'offer':
     case 'answer':
       return isPeerId(p.negotiationId) && typeof p.sdp === 'string' && p.sdp.length <= 60_000 && p.sdp.startsWith('v=0');

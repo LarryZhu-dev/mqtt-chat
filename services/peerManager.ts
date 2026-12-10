@@ -1,7 +1,8 @@
 import {
-  isPeerId, isRecord, isSessionId, SignalCodec, SIGNAL_TTL_MS, validSignal,
+  isPeerId, isRecord, isSessionId, SignalCodec, SIGNAL_TTL_MS, signalIsFresh, validSignalEnvelope,
   type Signal, type SignalType
 } from './signalingService.ts';
+import { PeerSignalClock } from './peerSignalClock.ts';
 
 export type PeerState = 'Connecting' | 'Connected' | 'Disconnected' | 'Failed' |
   'IPv6 P2P Direct' | 'IPv4 P2P Direct' | 'TURN Relay';
@@ -30,6 +31,7 @@ export interface PeerManagerOptions {
 }
 
 interface Peer {
+  clock: PeerSignalClock;
   id: string;
   session: string;
   epoch: number;
@@ -238,7 +240,7 @@ export class PeerManager {
     this.handshake(p);
   }
 
-  private create(id: string, session: string, epoch: number, attempts: number): Peer | undefined {
+  private create(id: string, session: string, epoch: number, attempts: number, clock = new PeerSignalClock()): Peer | undefined {
     let pc: RTCPeerConnection;
     try {
       pc = new RTCPeerConnection({ iceServers: this.options.iceServers, bundlePolicy: 'max-bundle' });
@@ -253,7 +255,7 @@ export class PeerManager {
       return;
     }
     const p: Peer = {
-      id, session, epoch, attempts, pc, connectionId: this.prefix(id, session) + epoch,
+      id, session, epoch, attempts, pc, clock, connectionId: this.prefix(id, session) + epoch,
       snapshot: { id, state: 'Connecting', detail: attempts ? `第 ${attempts} 次重试 · ${WAIT_FOR_PEER}` : WAIT_FOR_PEER, protocol: '', open: false },
       ready: false, open: false, makingOffer: false, readingStats: false, awaitingGeneration: false,
       inbound: Promise.resolve(), outbound: Promise.resolve(), candidates: [],
@@ -314,6 +316,8 @@ export class PeerManager {
   }
 
   private failureDetail(p: Peer) {
+    if (!p.ready && p.clock.awaitingFirstSample)
+      return '对方信令的时间超出有效范围，未能完成校时。请刷新双方页面，并检查设备的自动日期与时间';
     if (!p.ready) return '联系对方超时，请确认对方仍在房间';
     if (p.pc.signalingState === 'have-local-offer') return '对方设备没有回应连接请求，请重试';
     if (!p.pc.remoteDescription) return '双方还未完成连接信息交换，请重试';
@@ -381,14 +385,39 @@ export class PeerManager {
     let signal: unknown;
     try { signal = await this.codec.open(wire); }
     finally { this.decoding--; }
-    if (!validSignal(signal, this.options.roomId, this.options.localId, this.options.sessionId)) return;
+    if (!validSignalEnvelope(signal, this.options.roomId, this.options.localId, this.options.sessionId)) return;
     let p = this.peers.get(signal.fromClientId);
     if (!p || signal.sessionId !== p.session) return;
+    const prefix = this.prefix(p.id, p.session);
+    if (!signal.connectionId.startsWith(prefix)) return;
+    const suffix = signal.connectionId.slice(prefix.length);
+    const epoch = Number(suffix);
+    if (!Number.isSafeInteger(epoch) || epoch < 0 || String(epoch) !== suffix) return;
+
+    // Clock messages may cross a connection generation, never a room or peer session.
+    // They cannot mutate the RTC transport or refresh an existing signal's timestamp.
+    if (signal.type === 'clock-request') {
+      const nonce = signal.payload.nonce as string;
+      if (p.clock.shouldReply(nonce)) this.emit(p, 'clock-response', {nonce});
+      return;
+    }
+    if (signal.type === 'clock-response') {
+      const nonce = signal.payload.nonce as string;
+      if (p.clock.accept(nonce, signal.timestamp, signal.expiresAt)) {
+        this.emit(p, 'status', {state:p.awaitingGeneration ? 'reset' : 'hello', resendDescription:true});
+      }
+      return;
+    }
+    const peerNow = p.clock.now();
+    if (!signalIsFresh(signal, peerNow)) {
+      const nonce = p.clock.request();
+      if (nonce) {
+        this.progress(p,'正在核对两台设备的信令时间');
+        this.emit(p,'clock-request',{nonce});
+      }
+      return;
+    }
     if (p.connectionId !== signal.connectionId) {
-      const prefix = this.prefix(p.id, p.session);
-      if (!signal.connectionId.startsWith(prefix)) return;
-      const epoch = Number(signal.connectionId.slice(prefix.length));
-      if (!Number.isSafeInteger(epoch) || epoch < 0 || String(epoch) !== signal.connectionId.slice(prefix.length)) return;
       if (this.leader(p.id)) {
         if (epoch > p.epoch && epoch < Number.MAX_SAFE_INTEGER && signal.type === 'status' && signal.payload.state === 'reset') {
           this.rebuild(p, epoch + 1);
@@ -406,18 +435,18 @@ export class PeerManager {
         return;
       }
       this.dispose(p);
-      p = this.create(p.id, p.session, epoch, Math.min(p.attempts + 1, MAX_RETRIES));
+      p = this.create(p.id, p.session, epoch, Math.min(p.attempts + 1, MAX_RETRIES), p.clock);
       if (!p) return;
     }
     if (p.awaitingGeneration) return;
     if (p.seen.has(signal.messageId) || p.seen.size >= 4096) return;
-    p.seen.set(signal.messageId, signal.expiresAt);
+    p.seen.set(signal.messageId, performance.now() + signal.expiresAt - peerNow);
     const peer = p;
     await this.enqueue(peer, () => this.handle(peer, signal));
   }
 
   private async handle(p: Peer, signal: Signal) {
-    if (signal.expiresAt <= Date.now()) return;
+    if (!signalIsFresh(signal,p.clock.now())) return;
     const pc = p.pc;
     const data = signal.payload;
     switch (signal.type) {
@@ -430,7 +459,16 @@ export class PeerManager {
           if (this.leader(p.id)) this.rebuild(p);
           return;
         }
-        if (data.state === 'hello') this.emit(p, 'status', { state: 'ready' });
+        if (data.state === 'hello') {
+          this.emit(p, 'status', { state: 'ready' });
+          const description = pc.localDescription;
+          if (data.resendDescription === true && description) {
+            if (description.type === 'offer' && p.localOffer)
+              this.emit(p,'offer',{negotiationId:p.localOffer,sdp:description.sdp});
+            if (description.type === 'answer' && p.answeredOffer)
+              this.emit(p,'answer',{negotiationId:p.answeredOffer,sdp:description.sdp});
+          }
+        }
         if (this.leader(p.id) && !p.channel) this.attach(p, pc.createDataChannel('room', { ordered: true }));
         if (!p.ready) {
           p.ready = true;
@@ -526,7 +564,8 @@ export class PeerManager {
     for (const [key, until] of this.retired) if (until < now) this.retired.delete(key);
     for (const [key, entry] of this.departed) if (entry.until < now) this.departed.delete(key);
     for (const p of this.peers.values()) {
-      for (const [key, until] of p.seen) if (until <= now) p.seen.delete(key);
+      const receivedTime = performance.now();
+      for (const [key, until] of p.seen) if (until <= receivedTime) p.seen.delete(key);
       if (p.open || (Number.isFinite(p.deadline) && (p.pc.localDescription || p.pc.remoteDescription))) void this.stats(p);
       if (p.open) continue;
       if (p.deadline <= now) this.recover(p);
@@ -573,7 +612,7 @@ export class PeerManager {
   }
   private rebuild(p: Peer, epoch = p.epoch + 1) {
     this.dispose(p);
-    const next = this.create(p.id, p.session, epoch, p.attempts);
+    const next = this.create(p.id, p.session, epoch, p.attempts, p.clock);
     if (next) this.emit(next, 'status', { state: 'hello' });
   }
 

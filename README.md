@@ -45,7 +45,7 @@ npm run preview
 
 点击房间左上角的网络图标，打开 **连接诊断 → 配置 STUN / TURN**。可输入多个以空格分隔的地址。默认 STUN 为 `stun:stun.l.google.com:19302`，留空可仅用 host 候选；TURN 默认为空。有可用服务时填写例如 `turn:turn.example.org:3478?transport=udp` 或 `turns:turn.example.org:5349?transport=tcp`，以及服务商提供的账号和密码。设置存于本标签页，保存后在现有连接上重新协商网络路径，待发送消息继续保留。中继带宽与费用取决于 TURN 提供方。
 
-左上角图标反映信令连接状态。诊断面板显示每位成员的连接状态和实际网络路径。浏览器 `getStats()` 的已选 candidate pair 中任一端为 relay，就显示 **TURN Relay**。两端实际地址族明确时显示 **IPv6 P2P Direct** 或 **IPv4 P2P Direct**，并列出 UDP/TCP。浏览器隐藏地址或统计时保留未知状态。界面不展示完整 IP。连接失败后可修改 ICE 配置或点击重新连接。
+左上角图标在等待成员时为灰色，建立 P2P 连接时显示进度图标，全部数据通道可用时为绿色，部分可用时显示黄色警示，连接失败或断开时为红色。悬停可查看原因，点击可查看每位成员的协商进度和实际网络路径。浏览器 `getStats()` 的已选 candidate pair 中任一端为 relay，就显示 **TURN Relay**。两端实际地址族明确时显示 **IPv6 P2P Direct** 或 **IPv4 P2P Direct**，并列出 UDP/TCP。浏览器隐藏地址或统计时保留未知状态。界面不展示完整 IP。连接失败后可修改 ICE 配置或点击重新连接。
 
 ## 文件和图片
 

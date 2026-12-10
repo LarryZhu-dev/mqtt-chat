@@ -4,7 +4,7 @@ import {createInviteSecret} from '../../services/signalingService';
 import type {Page} from '@playwright/test';
 
 async function checkPeer(page:Page, name?:string) {
-  await page.getByTitle('连接诊断').click();
+  await page.getByRole('button',{name:/^连接诊断，/}).click();
   const dialog=page.getByRole('dialog',{name:'连接诊断'});
   if (name) {
     const route=dialog.locator('.peer-route').filter({has:page.getByText(name,{exact:true})});
@@ -26,6 +26,7 @@ test('private chat uses directed encrypted MQTT signaling and DataChannel receip
   await monitor.subscribeAsync('darkmqtt/room/'+id+'/#');
   try {
     const a=await openRoom(browser,id,'Alice',secret);
+    await expect(a.getByRole('button',{name:'连接诊断，等待其他成员加入，信令已连接'})).toBeVisible();
     const msg = 'private-'+crypto.randomUUID();
     await a.getByPlaceholder('发送消息...').fill(msg);
     await a.getByTitle('发送',{exact:true}).click();
@@ -33,6 +34,7 @@ test('private chat uses directed encrypted MQTT signaling and DataChannel receip
     const b=await openRoom(browser,id,'Bob',secret);
     await expect(b.locator('.bubble').getByText(msg,{exact:true})).toBeVisible({timeout:30000});
     await expect(a.locator('.msg-timestamp')).toContainText('已送达');
+    await expect(a.getByRole('button',{name:/^连接诊断，P2P 已连接/})).toBeVisible();
     await b.locator('.bubble').click({button:'right'});
     await b.getByRole('button',{name:'👍',exact:true}).click();
     await expect(a.locator('.reaction-pill')).toContainText('👍');
@@ -41,7 +43,7 @@ test('private chat uses directed encrypted MQTT signaling and DataChannel receip
     await b.getByPlaceholder('发送消息...').fill('@Alice 收到');
     await b.getByTitle('发送',{exact:true}).click();
     await expect(a.locator('.message-mentioned .reply-context')).toContainText(msg);
-    await a.getByTitle('连接诊断').click();
+    await a.getByRole('button',{name:/^连接诊断，/}).click();
     const diagnostics = a.getByRole('dialog',{name:'连接诊断'});
     await expect(diagnostics.locator('.peer-route')).toHaveCount(1);
     await expect(diagnostics.locator('.peer-route')).toContainText(/UDP|TCP/i,{timeout:15000});
@@ -52,6 +54,7 @@ test('private chat uses directed encrypted MQTT signaling and DataChannel receip
     await checkPeer(wrong);
     await b.getByTitle('退出房间').click();
     await checkPeer(a);
+    await expect(a.getByRole('button',{name:'连接诊断，等待其他成员加入，信令已连接'})).toBeVisible();
     const signals=packets.filter(p=>p.topic.includes('/signal/'));
     expect(signals.length).toBeGreaterThan(2);
     expect(signals.every(p=>!p.retain)).toBe(true);
@@ -121,7 +124,7 @@ test('changing ICE settings keeps waiting messages and the current room session'
   await a.getByPlaceholder('发送消息...').fill('等待目标成员');
   await a.getByTitle('发送',{exact:true}).click();
   const configure=async()=>{
-    await a.getByTitle('连接诊断').click();
+    await a.getByRole('button',{name:/^连接诊断，/}).click();
     const dialog=a.getByRole('dialog',{name:'连接诊断'});
     await dialog.getByText('配置 STUN / TURN',{exact:true}).click();
     await dialog.getByLabel('STUN 地址',{exact:true}).fill('stun:127.0.0.1:53479');

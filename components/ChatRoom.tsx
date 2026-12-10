@@ -9,12 +9,13 @@ import { roomUrl } from '../services/roomLinks';
 import { ConferencePanel } from './ConferencePanel';
 import { TransferPanel } from './TransferPanel';
 import { NetworkPanel } from './NetworkPanel';
+import { ConnectionIndicator } from './ConnectionIndicator';
 import { generateUUID } from '../utils/helpers';
 import { InputArea } from './InputArea';
 import { MessageBubble } from './MessageBubble';
 import { ImageLightbox } from './ImageLightbox';
 import { VipEffectsLayer } from './VipEffectsLayer';
-import { LogOut, Trash2, Users, Settings, Lock, Globe, Check, X, ShieldAlert, Wifi, WifiOff, Clock, Copy, Reply, Download, ArrowDown, Server } from 'lucide-react';
+import { LogOut, Trash2, Users, Settings, Lock, Globe, Check, X, ShieldAlert, Clock, Copy, Reply, Download, ArrowDown, Server } from 'lucide-react';
 
 interface ChatRoomProps {
   user: UserProfile;
@@ -31,7 +32,7 @@ function contextMenuPosition({x, y}: {x: number; y: number}): React.CSSPropertie
 export const ChatRoom: React.FC<ChatRoomProps> = ({ user, room: initialRoom, onLeave }) => {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [onlineUsers, setOnlineUsers] = useState<Map<string, OnlineUser>>(new Map());
-  const [isConnected, setIsConnected] = useState(false);
+  const [signalingReady, setSignalingReady] = useState<boolean | null>(null);
   const [replyingTo, setReplyingTo] = useState<ChatMessage | null>(null);
   const [showUserList, setShowUserList] = useState(false);
   
@@ -119,6 +120,8 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({ user, room: initialRoom, onL
     let current = true;
     let service: RoomSession;
     const timers = new Set<ReturnType<typeof setTimeout>>();
+    setSignalingReady(null);
+    setPeers([]);
     const update = <T,>(handler: (value: T) => void) => (value: T) => { if (current) handler(value); };
     const receive = (msg: ChatMessage) => {
       if (!current) return;
@@ -127,7 +130,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({ user, room: initialRoom, onL
     };
     try {
       service = new RoomSession(user,room,{
-        connected:update(setIsConnected), users:update(setOnlineUsers), peers:update(setPeers),
+        connected:update(setSignalingReady), users:update(setOnlineUsers), peers:update(setPeers),
         vote:update(setActiveVote), config:update(setRoomConfig), message:receive,
         delivery:(id,delivery) => { if (current) setMessages(prev => prev.map(m => m.id === id && m.senderId === user.clientId ? {...m,delivery} : m)); },
         reaction:(id,reaction) => { if (current) handleReaction(id,reaction); },
@@ -152,9 +155,13 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({ user, room: initialRoom, onL
           }
         }, error:update(setNotice)
       }, previousConfig.current);
-      setSession(service); setIsConnected(false); setPeers([]); setTransfers([]); setOnlineUsers(new Map()); setNotice('');
-      void service.start().catch(() => { if (current) setNotice('无法初始化房间，请检查浏览器权限、Broker 和 ICE 设置'); });
+      setSession(service); setTransfers([]); setOnlineUsers(new Map()); setNotice('');
+      void service.start().catch(() => {
+        if (current) { setSignalingReady(false); setNotice('无法初始化房间，请检查浏览器权限、Broker 和 ICE 设置'); }
+      });
     } catch (err) {
+      setSession(null);
+      setSignalingReady(false);
       setNotice(err instanceof Error ? err.message : '网络配置无效');
     }
     return () => {
@@ -278,9 +285,7 @@ export const ChatRoom: React.FC<ChatRoomProps> = ({ user, room: initialRoom, onL
 
       <header className="chat-header">
         <div className="room-identity">
-             <button type="button" className="btn-icon connection-icon" title="连接诊断" aria-label={isConnected ? '连接诊断，信令已连接' : '连接诊断，信令未连接'} aria-haspopup="dialog" onClick={() => setShowNetwork(true)}>
-                {isConnected ? <Wifi size={18} color="#4caf50" /> : <WifiOff size={18} color="#ef5350" />}
-             </button>
+             <ConnectionIndicator signaling={signalingReady} peers={peers} onClick={() => setShowNetwork(true)} />
              <div className="room-info-block">
                  <h2 className="flex items-center gap-2">
                      <span>{roomConfig?.topicName || initialRoom.topicName}</span>

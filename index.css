@@ -350,6 +350,14 @@ body {
   background: var(--bg-input);
   font-size: 14px;
 }
+.connection-icon.connection-idle { color: var(--text-muted); }
+.connection-icon.connection-pending, .connection-icon.connection-warning { color: var(--warning); }
+.connection-icon.connection-connected { color: #81c995; }
+.connection-icon.connection-error { color: var(--danger); }
+@media (prefers-reduced-motion: no-preference) {
+  .connection-pending svg { animation: connection-spin 1.4s linear infinite; }
+}
+@keyframes connection-spin { to { transform: rotate(360deg); } }
 .room-info-block h2 span, .room-subtitle span {
   min-width: 0;
   overflow: hidden;

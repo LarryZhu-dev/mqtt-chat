@@ -27,6 +27,6 @@ export async function openRoom(browser:Browser,roomId:string,name:string,secret?
   if (customBroker) url.searchParams.set('b',Buffer.from(JSON.stringify(broker)).toString('base64'));
   if (secret) url.hash='key='+secret;
   await page.goto(url.href);
-  await page.getByRole('button',{name:'连接诊断，信令已连接',exact:true}).waitFor({timeout:30000});
+  await page.getByRole('button',{name:/^连接诊断，.*信令已连接$/}).waitFor({timeout:30000});
   return page;
 }

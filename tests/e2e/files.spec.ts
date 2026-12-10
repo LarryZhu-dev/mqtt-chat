@@ -161,7 +161,7 @@ test('360 与 390 像素视口可操作聊天工具栏、输入框和长文件�
       await expect(page.getByPlaceholder('发送消息...')).toHaveValue('😀');
       await page.keyboard.press('Escape');
       await expect(picker).toHaveCount(0);
-      await page.getByTitle('连接诊断').click();
+      await page.getByRole('button',{name:/^连接诊断，/}).click();
       await page.getByRole('dialog',{name:'连接诊断'}).getByRole('button',{name:'关闭'}).click();
       await page.getByTitle('视频通话').click();
       await page.getByRole('dialog',{name:'通话'}).getByRole('button',{name:'取消'}).click();

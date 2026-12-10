@@ -3,6 +3,8 @@ import {
   type Signal, type SignalType
 } from './signalingService.ts';
 import { PeerSignalClock } from './peerSignalClock.ts';
+import { addressFamily, candidateFragment, fragments, IcePathEvidence, observedDirectPaths } from './icePathEvidence.ts';
+export { observedDirectPaths } from './icePathEvidence.ts';
 
 export type PeerState = 'Connecting' | 'Connected' | 'Disconnected' | 'Failed' |
   'IPv6 P2P Direct' | 'IPv4 P2P Direct' | 'TURN Relay';
@@ -56,6 +58,8 @@ interface Peer {
   candidateError?: number;
   pendingSends: number;
   readingStats: boolean;
+  localEvidence: IcePathEvidence;
+  remoteEvidence: IcePathEvidence;
 }
 
 const MAX_FRAME = 64 * 1024;
@@ -74,32 +78,6 @@ function negotiationStage(p: Peer): Stage {
   if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') return Stage.IceConnected;
   if (pc.iceConnectionState === 'checking') return Stage.Checking;
   return pc.remoteDescription ? Stage.Candidates : Stage.PrepareOffer;
-}
-
-function family(address: unknown) {
-  if (typeof address !== 'string') return 0;
-  if (/^[\da-f:]+(?:%[\w.-]+)?$/i.test(address) && address.includes(':')) return 6;
-  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(address)) return 4;
-  return 0;
-}
-
-const directCandidateTypes: Readonly<Record<string, string>> = {
-  host: '设备接口', srflx: 'STUN 映射', prflx: '连通检查发现的地址'
-};
-
-// Report only categories actually present in ICE stats, never addresses or ports.
-export function observedDirectPaths(stats: RTCStatsReport) {
-  const local = new Set<string>(), remote = new Set<string>();
-  stats.forEach(candidate => {
-    if (candidate.type !== 'local-candidate' && candidate.type !== 'remote-candidate') return;
-    const kind = directCandidateTypes[candidate.candidateType];
-    if (!kind) return;
-    const version = family(candidate.address ?? candidate.ip);
-    const protocol = String(candidate.protocol ?? '').toUpperCase();
-    const label = [version ? 'IPv' + version : '', protocol, kind].filter(Boolean).join(' ');
-    (candidate.type === 'local-candidate' ? local : remote).add(label);
-  });
-  return {localDirectPaths:[...local].sort().join('、'), remoteDirectPaths:[...remote].sort().join('、')};
 }
 
 /** Only a transport-selected pair (or Firefox's explicit selected flag) identifies the active route. */
@@ -123,8 +101,8 @@ export function selectedRoute(stats: RTCStatsReport): Pick<PeerSnapshot, 'state'
   }
   const direct = (candidate: any) => ['host', 'srflx', 'prflx'].includes(candidate?.candidateType);
   if (direct(local) && direct(remote)) {
-    const localFamily = family(local.address ?? local.ip);
-    const remoteFamily = family(remote.address ?? remote.ip);
+    const localFamily = addressFamily(local.address ?? local.ip);
+    const remoteFamily = addressFamily(remote.address ?? remote.ip);
     if (localFamily && localFamily === remoteFamily) {
       const types = [local.candidateType,remote.candidateType];
       const detail = types.includes('srflx') ? '选中的直连路径使用了 STUN 映射' :
@@ -134,10 +112,6 @@ export function selectedRoute(stats: RTCStatsReport): Pick<PeerSnapshot, 'state'
     return { state: 'Connected', protocol, detail: '已直连，浏览器未报告明确的 IP 版本' };
   }
   return { state: 'Connected', protocol, detail: '数据通道已连接，候选路径统计不可用' };
-}
-
-function fragments(sdp?: string) {
-  return new Set(Array.from((sdp || '').matchAll(/^a=ice-ufrag:([^\r\n]+)/gm), match => match[1]));
 }
 
 function waitForBuffer(channel: RTCDataChannel): Promise<void> {
@@ -259,11 +233,17 @@ export class PeerManager {
       snapshot: { id, state: 'Connecting', detail: attempts ? `第 ${attempts} 次重试 · ${WAIT_FOR_PEER}` : WAIT_FOR_PEER, protocol: '', open: false },
       ready: false, open: false, makingOffer: false, readingStats: false, awaitingGeneration: false,
       inbound: Promise.resolve(), outbound: Promise.resolve(), candidates: [],
+      localEvidence:new IcePathEvidence(), remoteEvidence:new IcePathEvidence(),
       seen: new Map(), offers: new Set(), deadline: Date.now() + CONNECT_TIMEOUT, furthestStage: Stage.Handshake, pendingSends: 0
     };
     this.peers.set(id, p);
     pc.onicecandidate = event => {
-      if (this.current(p) && event.candidate) this.emit(p, 'candidate', { ...event.candidate.toJSON() });
+      if (!this.current(p) || !event.candidate) return;
+      const {candidate, sdpMid, sdpMLineIndex, usernameFragment} = event.candidate;
+      this.emit(p, 'candidate', {candidate,sdpMid,sdpMLineIndex,usernameFragment});
+      p.localEvidence.observeDescription(pc.localDescription?.sdp);
+      p.localEvidence.observeLine(candidate, usernameFragment);
+      this.publishPaths(p);
     };
     pc.onicecandidateerror = event => { p.candidateError = event.errorCode; };
     pc.onnegotiationneeded = () => { void this.enqueue(p, () => this.offer(p)); };
@@ -291,7 +271,11 @@ export class PeerManager {
   }
 
   private progress(p: Peer, detail?: string) {
-    if (!this.current(p) || p.open || !Number.isFinite(p.deadline)) return;
+    if (!this.current(p)) return;
+    p.localEvidence.observeDescription(p.pc.localDescription?.sdp);
+    p.remoteEvidence.observeDescription(p.pc.remoteDescription?.sdp);
+    this.publishPaths(p);
+    if (p.open || !Number.isFinite(p.deadline)) return;
     const pc = p.pc;
     if (!detail) {
       if (['failed','disconnected','closed'].includes(pc.connectionState) ||
@@ -524,14 +508,21 @@ export class PeerManager {
 
   private async receiveCandidate(p: Peer, candidate: RTCIceCandidateInit) {
     const remote = p.pc.remoteDescription;
+    const generation = candidateFragment(candidate.candidate,candidate.usernameFragment);
     // Offers can collide while sharing ICE credentials. Only accepted SDP determines
     // which generation is usable; a rolled-back offer can share its ufrag with an answer.
-    if (!remote || (candidate.usernameFragment && !fragments(remote.sdp).has(candidate.usernameFragment))) {
+    if (!remote || (generation && !fragments(remote.sdp).has(generation))) {
       if (p.candidates.length >= 128) p.candidates.shift();
       p.candidates.push(candidate);
       return;
     }
-    try { await p.pc.addIceCandidate(candidate); } catch { /* An invalid or superseded candidate cannot invalidate its SDP. */ }
+    try {
+      await p.pc.addIceCandidate(candidate);
+    } catch { return; }
+    if (!this.current(p)) return;
+    p.remoteEvidence.observeDescription(p.pc.remoteDescription?.sdp);
+    p.remoteEvidence.observeLine(candidate.candidate,candidate.usernameFragment);
+    this.publishPaths(p);
   }
 
   private async flushCandidates(p: Peer) {
@@ -542,17 +533,23 @@ export class PeerManager {
     }
   }
 
+  private publishPaths(p: Peer, stats?: RTCStatsReport) {
+    const paths = observedDirectPaths(stats,p.localEvidence,p.remoteEvidence);
+    if (paths.localDirectPaths !== (p.snapshot.localDirectPaths ?? '') || paths.remoteDirectPaths !== (p.snapshot.remoteDirectPaths ?? '')) {
+      p.snapshot = {...p.snapshot,...paths};
+      this.changed();
+    }
+  }
+
   private async stats(p: Peer) {
     if (p.readingStats) return;
     p.readingStats = true;
     try {
+      const localGeneration = p.localEvidence.generation, remoteGeneration = p.remoteEvidence.generation;
       const stats = await p.pc.getStats();
       if (!this.current(p)) return;
-      const paths = observedDirectPaths(stats);
-      if (paths.localDirectPaths !== p.snapshot.localDirectPaths || paths.remoteDirectPaths !== p.snapshot.remoteDirectPaths) {
-        p.snapshot = {...p.snapshot,...paths};
-        this.changed();
-      }
+      if (localGeneration !== p.localEvidence.generation || remoteGeneration !== p.remoteEvidence.generation) return;
+      this.publishPaths(p,stats);
       const route = selectedRoute(stats);
       if (p.open) this.status(p, route.state, route.detail, route.protocol);
     } catch {

@@ -76,3 +76,13 @@ test('waiting candidates cannot crowd out a candidate matching the installed rem
   await candidate(4428,'active');
   assert.deepEqual(pc.applied.map(c => c.usernameFragment),['active']);
 });
+
+test('a candidate with its ICE generation only in the candidate line waits for the matching SDP', async t => {
+  const {pc,incoming,offer}=await connectedSignaling(t);
+  const negotiationId=await offer();
+  const candidate='candidate:1 1 UDP 1694498815 198.51.100.1 4500 typ srflx ufrag next';
+  await incoming('candidate',{candidate,sdpMid:'0',usernameFragment:null});
+  assert.equal(pc.applied.length,0);
+  await incoming('answer',{negotiationId,sdp:sdp('next')});
+  assert.deepEqual(pc.applied.map(c=>c.candidate),[candidate]);
+});

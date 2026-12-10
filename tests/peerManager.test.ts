@@ -20,12 +20,18 @@ test('route reads the selected pair only, redacts addresses, and never labels re
 
 class FakeConnection {
   signalingState = 'stable';
+  connectionState = 'new';
+  iceConnectionState = 'new';
+  onsignalingstatechange?: () => void;
+  oniceconnectionstatechange?: () => void;
+  onnegotiationneeded?: () => void;
   remoteDescription?: RTCSessionDescriptionInit;
   localDescription?: RTCSessionDescriptionInit;
   candidates: RTCIceCandidateInit[] = [];
   descriptions: RTCSessionDescriptionInit[] = [];
   closed = false;
   close() { this.closed = true; }
+  createDataChannel() { return { readyState:'connecting', close() {} }; }
   getSenders() { return []; }
   async setRemoteDescription(value: RTCSessionDescriptionInit) {
     this.descriptions.push(value);
@@ -50,6 +56,98 @@ test('each discovered room member gets a connection in a large mesh', t => {
   const connections = peerIds.map(id => manager.getConnection(id));
   assert.ok(connections.every(pc => pc instanceof FakeConnection));
   assert.equal(new Set(connections).size, peerIds.length);
+});
+
+test('lost hello is retried on the same generation and a silent peer reaches a stable, retryable failure', async t => {
+  let tick!: () => void;
+  let now = Date.now();
+  t.mock.method(Date,'now',() => now);
+  t.mock.method(globalThis,'setInterval',(fn:()=>void) => { tick=fn; return 0; });
+  const previous = globalThis.RTCPeerConnection;
+  globalThis.RTCPeerConnection = FakeConnection as unknown as typeof RTCPeerConnection;
+  t.after(() => { globalThis.RTCPeerConnection = previous; });
+  const sent: any[] = [];
+  let peer!: PeerSnapshot;
+  const manager = new PeerManager({roomId:'room', localId:'a',sessionId:'one',iceServers:[],
+    sendSignal:(_,wire) => { sent.push(wire); }, onPeers: peers => { [peer] = peers; }});
+  t.after(() => manager.close());
+  manager.observePeer('b','two');
+  const pc = manager.getConnection('b') as unknown as FakeConnection;
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.match(peer.detail,/信令握手/);
+  now += 3000; tick();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(sent.map(s=>[s.payload.state,s.connectionId]),[['hello','one.two.0'],['hello','one.two.0']]);
+  for (let i=0;i<4;i++) {
+    now += 26000; tick();
+    await new Promise(resolve=>setImmediate(resolve));
+  }
+  assert.equal(peer.state,'Failed');
+  assert.match(peer.detail,/信令握手超时/);
+  pc.onsignalingstatechange!();
+  pc.iceConnectionState = 'disconnected';
+  pc.oniceconnectionstatechange!();
+  now += 26000; tick();
+  assert.equal(peer.state,'Failed');
+  manager.retry('b');
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(peer.state,'Connecting');
+  assert.equal(sent.at(-1).payload.state,'hello');
+  assert.equal(manager.getConnection('b'),pc as any);
+});
+
+test('pending SDP, candidate checks and the SCTP channel have separate progress; an unanswered offer can be retried', async t => {
+  const previous = globalThis.RTCPeerConnection;
+  globalThis.RTCPeerConnection = FakeConnection as unknown as typeof RTCPeerConnection;
+  t.after(() => { globalThis.RTCPeerConnection = previous; });
+  let peer!: PeerSnapshot;
+  const sent: any[] = [];
+  const manager = new PeerManager({roomId:'room',localId:'a',sessionId:'one',iceServers:[],
+    sendSignal:(_,wire) => { sent.push(wire); }, onPeers:peers=>{ [peer] = peers; }});
+  t.after(()=>manager.close());
+  manager.observePeer('b','two');
+  const incoming = (epoch:number,type:string,payload:object) => ({
+    protocolVersion:1,roomId:'room',fromClientId:'b',toClientId:'a',sessionId:'two',toSessionId:'one',
+    connectionId:'one.two.'+epoch,messageId:crypto.randomUUID(),timestamp:Date.now(),expiresAt:Date.now()+30_000,type,payload
+  });
+  await manager.receiveSignal(incoming(0,'status',{state:'ready'}));
+  const initial = manager.getConnection('b') as unknown as FakeConnection;
+  initial.onnegotiationneeded!();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.match(peer.detail,/等待对方返回 SDP 应答/);
+  manager.retry('b');
+  assert.equal(initial.closed,true);
+  const next = manager.getConnection('b') as unknown as FakeConnection;
+  await manager.receiveSignal(incoming(1,'status',{state:'ready'}));
+  next.onnegotiationneeded!();
+  await new Promise(resolve=>setImmediate(resolve));
+  const offer = sent.at(-1);
+  assert.equal(offer.type,'offer');
+  assert.equal(offer.connectionId,'one.two.1');
+  await manager.receiveSignal(incoming(1,'answer',{sdp:'v=0\r\n',negotiationId:offer.payload.negotiationId}));
+  next.iceConnectionState='checking'; next.oniceconnectionstatechange!();
+  assert.match(peer.detail,/检查 ICE 候选/);
+  next.iceConnectionState='completed'; next.oniceconnectionstatechange!();
+  assert.match(peer.detail,/等待数据通道打开/);
+  assert.equal(peer.open,false);
+});
+
+test('a leader that forgot the generation honors a reset from the same peer session', async t => {
+  const previous = globalThis.RTCPeerConnection;
+  globalThis.RTCPeerConnection = FakeConnection as unknown as typeof RTCPeerConnection;
+  t.after(() => { globalThis.RTCPeerConnection = previous; });
+  const sent:any[] = [];
+  const manager = new PeerManager({roomId:'room',localId:'a',sessionId:'one',iceServers:[],
+    sendSignal:(_,wire)=>{ sent.push(wire); }});
+  t.after(()=>manager.close());
+  manager.observePeer('b','two');
+  const first = manager.getConnection('b') as unknown as FakeConnection;
+  await manager.receiveSignal({protocolVersion:1, roomId:'room',fromClientId:'b',toClientId:'a',sessionId:'two',toSessionId:'one',
+    connectionId:'one.two.7',messageId:crypto.randomUUID(),timestamp:Date.now(),expiresAt:Date.now()+30000,type:'status',payload:{state:'reset'}});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(first.closed,true);
+  assert.equal(sent.at(-1).connectionId,'one.two.8');
+  assert.equal(sent.at(-1).payload.state,'hello');
 });
 
 test('queues early ICE, ignores duplicate SDP and stale generations, releases old peers and listeners', async t => {

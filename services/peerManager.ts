@@ -18,7 +18,7 @@ export interface PeerManagerOptions {
   sessionId: string;
   secret?: string;
   iceServers: RTCIceServer[];
-  sendSignal: (target: string, wire: unknown) => void;
+  sendSignal: (target: string, wire: unknown) => void | Promise<void>;
   onPacket?: (peer: string, packet: Record<string, any>) => void;
   onBinary?: (peer: string, buffer: ArrayBuffer) => void;
   onOpen?: (peer: string) => void;
@@ -56,6 +56,8 @@ interface Peer {
 const MAX_FRAME = 64 * 1024;
 const BUFFER_LIMIT = 512 * 1024;
 const CONNECT_TIMEOUT = 25_000;
+const MAX_RETRIES = 3;
+const WAIT_FOR_PEER = '等待对方确认信令握手';
 
 function family(address: unknown) {
   if (typeof address !== 'string') return 0;
@@ -156,7 +158,7 @@ export class PeerManager {
     p.inbound = p.inbound.then(async () => {
       if (this.current(p)) await operation();
     }).catch(() => {
-      if (this.current(p) && !p.open) this.status(p, 'Connecting', '信令协商未完成，等待重新协商');
+      this.progress(p, '处理协商信令失败，等待重试');
     });
     return p.inbound;
   }
@@ -168,12 +170,18 @@ export class PeerManager {
       connectionId: p.connectionId, messageId: crypto.randomUUID(), timestamp: now,
       expiresAt: now + SIGNAL_TTL_MS, type, payload
     };
+    const failed = () => this.progress(p, '信令发送失败，等待重试');
     p.outbound = p.outbound.then(async () => {
       const wire = await this.codec.seal(signal);
-      if ((type === 'leave' || this.current(p)) && signal.expiresAt > Date.now()) this.options.sendSignal(p.id, wire);
-    }).catch(() => {
-      if (this.current(p) && !p.open) this.status(p, 'Connecting', '信令暂时无法发送');
-    });
+      if ((type === 'leave' || this.current(p)) && signal.expiresAt > Date.now()) {
+        // Publish in order, without making later candidates wait for an earlier PUBACK.
+        void Promise.resolve(this.options.sendSignal(p.id, wire)).catch(failed);
+      }
+    }).catch(failed);
+  }
+
+  private handshake(p: Peer) {
+    this.emit(p, 'status', { state: p.awaitingGeneration ? 'reset' : 'hello' });
   }
 
   observePeer(id: string, session: string) {
@@ -190,7 +198,7 @@ export class PeerManager {
     p = this.create(id, session, epoch, 0);
     if (!p) return;
     p.awaitingGeneration = !!last && !this.leader(id);
-    this.emit(p, 'status', { state: p.awaitingGeneration ? 'reset' : 'hello' });
+    this.handshake(p);
   }
 
   private create(id: string, session: string, epoch: number, attempts: number): Peer | undefined {
@@ -209,7 +217,7 @@ export class PeerManager {
     }
     const p: Peer = {
       id, session, epoch, attempts, pc, connectionId: this.prefix(id, session) + epoch,
-      snapshot: { id, state: 'Connecting', detail: '正在协商 ICE 路径', protocol: '', open: false },
+      snapshot: { id, state: 'Connecting', detail: WAIT_FOR_PEER, protocol: '', open: false },
       ready: false, open: false, makingOffer: false, readingStats: false, awaitingGeneration: false,
       inbound: Promise.resolve(), outbound: Promise.resolve(), candidates: [], ignoredFragments: new Set(),
       seen: new Map(), offers: new Set(), deadline: Date.now() + CONNECT_TIMEOUT, pendingSends: 0
@@ -231,20 +239,43 @@ export class PeerManager {
     pc.oniceconnectionstatechange = pc.onconnectionstatechange = () => {
       if (!this.current(p)) return;
       if (pc.connectionState === 'failed' || pc.iceConnectionState === 'failed') {
-        this.markDown(p, 'Failed', this.failureDetail(p));
-        if (p.deadline === Infinity || p.deadline > Date.now() + 1500) p.deadline = Date.now() + 1500;
+        this.markDown(p, 'Failed', this.failureDetail(p), 1500);
       } else if (pc.connectionState === 'disconnected' || pc.iceConnectionState === 'disconnected') {
-        this.markDown(p, 'Disconnected', '网络路径中断，等待 ICE 恢复');
-        p.deadline = Math.min(p.deadline, Date.now() + 9000);
+        this.markDown(p, 'Disconnected', '网络路径中断，等待 ICE 恢复', 9000);
       } else if (p.channel?.readyState === 'open' && pc.connectionState === 'connected') {
         this.markUp(p);
-      }
+      } else this.progress(p);
     };
+    pc.onicegatheringstatechange = pc.onsignalingstatechange = () => this.progress(p);
     this.changed();
     return p;
   }
 
+  private progress(p: Peer, detail?: string) {
+    if (!this.current(p) || p.open || !Number.isFinite(p.deadline)) return;
+    const pc = p.pc;
+    if (!detail) {
+      if (['failed','disconnected','closed'].includes(pc.connectionState) ||
+          ['failed','disconnected','closed'].includes(pc.iceConnectionState)) return;
+      if (!p.ready) detail = WAIT_FOR_PEER;
+      else if (pc.signalingState === 'have-local-offer') detail = '等待对方返回 SDP 应答';
+      else if (pc.signalingState === 'have-remote-offer') detail = '正在生成 SDP 应答';
+      else if (!pc.remoteDescription) detail = this.leader(p.id) ? '正在准备 SDP 提议' : '等待对方发送 SDP 提议';
+      else if (['connected','completed'].includes(pc.iceConnectionState) || pc.connectionState === 'connected')
+        detail = 'ICE 路径已建立，等待数据通道打开';
+      else if (pc.iceConnectionState === 'checking') detail = '正在检查 ICE 候选路径';
+      else if (pc.iceGatheringState === 'gathering') detail = '正在收集 ICE 候选地址';
+      else detail = '已交换 SDP，等待可用 ICE 候选路径';
+    }
+    this.status(p, 'Connecting', p.attempts ? `第 ${p.attempts} 次重试 · ${detail}` : detail);
+  }
+
   private failureDetail(p: Peer) {
+    if (!p.ready) return '信令握手超时，请确认对方仍在房间且双方已连上 Broker';
+    if (!p.pc.remoteDescription) return p.pc.signalingState === 'have-local-offer'
+      ? '未收到对方的 SDP 应答，请检查双方信令连接后重试' : '未完成 SDP 交换，请检查双方信令连接后重试';
+    if (['connected','completed'].includes(p.pc.iceConnectionState))
+      return 'ICE 路径已建立，但数据通道未能打开，请重新连接';
     const error = p.candidateError ? '（ICE ' + p.candidateError + '）' : '';
     return '未能建立可用网络路径' + error + '，请检查网络、STUN 或配置可用的 TURN';
   }
@@ -257,9 +288,11 @@ export class PeerManager {
     this.options.onOpen?.(p.id);
     void this.stats(p);
   }
-  private markDown(p: Peer, state: 'Disconnected' | 'Failed', detail: string) {
+  private markDown(p: Peer, state: 'Disconnected' | 'Failed', detail: string, retryDelay: number) {
+    if (!p.open && !Number.isFinite(p.deadline)) return;
     const wasOpen = p.open;
     p.open = false;
+    p.deadline = Math.min(p.deadline, Date.now() + retryDelay);
     this.status(p, state, detail);
     if (wasOpen) this.options.onClose?.(p.id);
   }
@@ -271,8 +304,7 @@ export class PeerManager {
     channel.onopen = () => this.markUp(p);
     channel.onclose = channel.onerror = () => {
       if (!this.current(p)) return;
-      this.markDown(p, 'Disconnected', '数据通道已关闭，等待重连');
-      p.deadline = Math.min(p.deadline, Date.now() + 1500);
+      this.markDown(p, 'Disconnected', '数据通道已关闭，等待重连', 1500);
     };
     channel.onmessage = event => {
       if (!this.current(p)) return;
@@ -295,6 +327,7 @@ export class PeerManager {
       if (!this.current(p) || p.pc.localDescription?.type !== 'offer') return;
       p.localOffer = crypto.randomUUID();
       this.emit(p, 'offer', { sdp: p.pc.localDescription.sdp, negotiationId: p.localOffer });
+      this.progress(p);
     } finally { p.makingOffer = false; }
   }
 
@@ -313,15 +346,23 @@ export class PeerManager {
       const epoch = Number(signal.connectionId.slice(prefix.length));
       if (!Number.isSafeInteger(epoch) || epoch < 0 || String(epoch) !== signal.connectionId.slice(prefix.length)) return;
       if (this.leader(p.id)) {
+        if (epoch > p.epoch && epoch < Number.MAX_SAFE_INTEGER && signal.type === 'status' && signal.payload.state === 'reset') {
+          this.rebuild(p, epoch + 1);
+          return;
+        }
         // The peer may have missed a generation while its presence was offline.
         if (epoch < p.epoch && signal.type === 'status' && ['hello', 'reset'].includes(String(signal.payload.state))) {
           this.emit(p, 'status', { state: 'hello' });
         }
         return;
       }
-      if (signal.type !== 'status' || signal.payload.state !== 'hello' || epoch <= p.epoch) return;
+      if (signal.type !== 'status' || signal.payload.state !== 'hello') return;
+      if (epoch < p.epoch) {
+        if (!p.open) this.emit(p, 'status', {state:'reset'});
+        return;
+      }
       this.dispose(p);
-      p = this.create(p.id, p.session, epoch, Math.min(p.attempts + 1, 3));
+      p = this.create(p.id, p.session, epoch, Math.min(p.attempts + 1, MAX_RETRIES));
       if (!p) return;
     }
     if (p.awaitingGeneration) return;
@@ -349,9 +390,14 @@ export class PeerManager {
         if (this.leader(p.id) && !p.channel) this.attach(p, pc.createDataChannel('room', { ordered: true }));
         if (!p.ready) {
           p.ready = true;
+          if (!p.open && !Number.isFinite(p.deadline)) {
+            p.attempts = 0;
+            p.deadline = Date.now() + CONNECT_TIMEOUT;
+          }
           // A local track may have raised negotiationneeded before the presence handshake.
           if (!this.leader(p.id) && pc.getSenders().some(sender => sender.track)) await this.offer(p);
         }
+        this.progress(p);
         return;
       case 'offer':
       case 'answer': {
@@ -377,6 +423,7 @@ export class PeerManager {
           await pc.setLocalDescription();
           if (pc.localDescription && this.current(p)) this.emit(p, 'answer', { negotiationId: id, sdp: pc.localDescription.sdp });
         } else { p.localOffer = undefined; }
+        this.progress(p);
         return;
       }
       case 'candidate': {
@@ -425,27 +472,31 @@ export class PeerManager {
       for (const [key, until] of p.seen) if (until <= now) p.seen.delete(key);
       if (p.open) void this.stats(p);
       else if (p.deadline <= now) this.recover(p);
+      else if (!p.ready && Number.isFinite(p.deadline)) this.handshake(p);
     }
   }
   private recover(p: Peer) {
-    if (p.attempts >= 3) {
+    if (p.attempts >= MAX_RETRIES) {
       p.deadline = Infinity;
       this.status(p, 'Failed', this.failureDetail(p));
       return;
     }
     p.attempts++;
     p.deadline = Date.now() + CONNECT_TIMEOUT;
-    this.status(p, 'Connecting', '正在重新协商网络路径');
-    if (!p.ready && p.epoch === 0) this.emit(p, 'status', { state: 'hello' });
-    if (p.attempts === 1 && p.ready && p.channel?.readyState !== 'closed') {
+    this.progress(p, '正在重新协商连接');
+    if (!p.ready) {
+      this.handshake(p);
+      return;
+    }
+    if (p.attempts === 1 && p.pc.signalingState === 'stable' && p.pc.remoteDescription && p.channel?.readyState !== 'closed') {
       if (this.leader(p.id)) p.pc.restartIce();
       else this.emit(p, 'ice-restart', {});
     } else if (this.leader(p.id)) this.rebuild(p);
     else this.emit(p, 'status', { state: 'reset' });
   }
-  private rebuild(p: Peer) {
+  private rebuild(p: Peer, epoch = p.epoch + 1) {
     this.dispose(p);
-    const next = this.create(p.id, p.session, p.epoch + 1, p.attempts);
+    const next = this.create(p.id, p.session, epoch, p.attempts);
     if (next) this.emit(next, 'status', { state: 'hello' });
   }
 
@@ -472,7 +523,7 @@ export class PeerManager {
         p.attempts = 0;
         p.deadline = Date.now() + CONNECT_TIMEOUT;
         this.status(p, 'Connecting', '正在使用新的 ICE 配置连接');
-        if (!p.ready) this.emit(p, 'status', { state: p.awaitingGeneration ? 'reset' : 'hello' });
+        if (!p.ready) this.handshake(p);
       }
       p.pc.restartIce();
     }
@@ -531,6 +582,7 @@ export class PeerManager {
       channel.close();
     }
     const pc = p.pc;
+    pc.onsignalingstatechange = pc.onicegatheringstatechange = null;
     pc.onconnectionstatechange = pc.oniceconnectionstatechange = pc.onicecandidateerror = pc.onicecandidate = null;
     pc.onnegotiationneeded = pc.ondatachannel = pc.ontrack = null;
     pc.close();

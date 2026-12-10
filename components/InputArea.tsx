@@ -1,37 +1,51 @@
 
 import React, { useState, useRef, useEffect } from 'react';
-import { Send, Image as ImageIcon, Smile, Paperclip, X } from 'lucide-react';
+import { Send, Smile, Paperclip, X } from 'lucide-react';
 import { compressImageFile } from '../utils/helpers';
 import { EmojiPicker } from './EmojiPicker';
+import './InputArea.css';
 
 interface InputAreaProps {
   onSendMessage: (text: string, image?: File) => boolean | void;
-  onSendFiles?: (files: File[]) => void;
+  onSendFiles: (files: File[]) => void;
   replyingTo: { id: string; content: string; username: string } | null;
   onCancelReply: () => void;
   insertText?: { text: string; id: number } | null;
 }
 
+interface ImageDraft { id: string; file: File }
+
+function ImagePreview({ file, remove }: { file: File; remove: () => void }) {
+  const [url, setUrl] = useState('');
+  useEffect(() => {
+    const src = URL.createObjectURL(file);
+    setUrl(src);
+    return () => URL.revokeObjectURL(src);
+  }, [file]);
+  return <div className="composer-image">
+    {url && <img src={url} alt={file.name} />}
+    <button type="button" aria-label={`移除 ${file.name}`} onClick={remove}><X size={14} /></button>
+  </div>;
+}
+
+function isImage(file: File) {
+  return file.type.startsWith('image/') ||
+    ((!file.type || file.type === 'application/octet-stream') && /\.(avif|bmp|gif|heic|heif|ico|jpe?g|jfif|png|svg|tiff?|webp)$/i.test(file.name));
+}
+
 export const InputArea: React.FC<InputAreaProps> = ({ onSendMessage, onSendFiles, replyingTo, onCancelReply, insertText }) => {
   const [text, setText] = useState('');
-  const [pendingImage, setPendingImage] = useState<File | null>(null);
-  const [previewUrl, setPreviewUrl] = useState('');
-  const [imageError, setImageError] = useState('');
-  const attachmentInput = useRef<HTMLInputElement>(null);
+  const [images, setImages] = useState<ImageDraft[]>([]);
+  const [preparing, setPreparing] = useState(0);
   const [showEmoji, setShowEmoji] = useState(false);
-  const fileInputRef = useRef<HTMLInputElement>(null);
+  const attachmentInput = useRef<HTMLInputElement>(null);
   const textAreaRef = useRef<HTMLTextAreaElement>(null);
-  
+  const emojiAnchor = useRef<HTMLDivElement>(null);
+  const mounted = useRef(true);
   useEffect(() => {
-    if (!pendingImage) { setPreviewUrl(''); return; }
-    const url = URL.createObjectURL(pendingImage);
-    setPreviewUrl(url);
-    return () => URL.revokeObjectURL(url);
-  }, [pendingImage]);
-
-  // Refs for click-outside detection
-  const emojiPickerRef = useRef<HTMLDivElement>(null);
-  const emojiButtonRef = useRef<HTMLButtonElement>(null);
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
 
   useEffect(() => {
     if (replyingTo) {
@@ -54,31 +68,35 @@ export const InputArea: React.FC<InputAreaProps> = ({ onSendMessage, onSendFiles
     }
   }, [insertText]);
 
-  // Handle click outside to close emoji picker
   useEffect(() => {
-    const handleClickOutside = (event: MouseEvent) => {
-      if (
-        emojiPickerRef.current &&
-        !emojiPickerRef.current.contains(event.target as Node) &&
-        !emojiButtonRef.current?.contains(event.target as Node)
-      ) {
-        setShowEmoji(false);
-      }
+    if (!showEmoji) return;
+    const dismissOutside = (e: PointerEvent) => {
+      if (!emojiAnchor.current?.contains(e.target as Node)) setShowEmoji(false);
     };
-
-    if (showEmoji) {
-      document.addEventListener('mousedown', handleClickOutside);
-    }
+    const dismissEscape = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setShowEmoji(false);
+    };
+    document.addEventListener('pointerdown', dismissOutside);
+    document.addEventListener('keydown', dismissEscape);
     return () => {
-      document.removeEventListener('mousedown', handleClickOutside);
+      document.removeEventListener('pointerdown', dismissOutside);
+      document.removeEventListener('keydown', dismissEscape);
     };
   }, [showEmoji]);
 
+  const canSend = !preparing && (!!text.trim() || images.length > 0);
   const handleSend = () => {
-    if (!text.trim() && !pendingImage) return;
-    if (onSendMessage(text.trim(), pendingImage || undefined) === false) return;
+    if (!canSend) return;
+    if (!images.length && onSendMessage(text.trim()) === false) return;
+    for (let i = 0; i < images.length; i++) {
+      if (onSendMessage(i === 0 ? text.trim() : '', images[i].file) === false) {
+        setImages(images.slice(i));
+        if (i > 0) setText('');
+        return;
+      }
+    }
     setText('');
-    setPendingImage(null);
+    setImages([]);
     setShowEmoji(false);
   };
 
@@ -89,35 +107,39 @@ export const InputArea: React.FC<InputAreaProps> = ({ onSendMessage, onSendFiles
     }
   };
 
-  const handlePaste = async (e: React.ClipboardEvent) => {
-    const items = e.clipboardData.items;
-    for (const item of items) {
-      if (item.type.indexOf('image') !== -1) {
-        e.preventDefault();
-        const blob = item.getAsFile();
-        if (blob) {
+  const addFiles = async (files: File[]) => {
+    if (!files.length) return;
+    setPreparing(count => count + 1);
+    const drafts: ImageDraft[] = [];
+    const attachments: File[] = [];
+    try {
+      for (const file of files) {
+        if (!mounted.current) return;
+        if (isImage(file)) {
           try {
-            setPendingImage(await compressImageFile(blob));
-            setImageError('');
-          } catch (err) {
-            setImageError('无法处理这张图片，可使用附件发送原文件。');
+            const compressed = await compressImageFile(file);
+            drafts.push({id: crypto.randomUUID(), file: compressed});
+            continue;
+          } catch {
+            // The browser may not have a decoder for this image format.
           }
         }
+        attachments.push(file);
       }
+      if (!mounted.current) return;
+      if (drafts.length) setImages(prev => [...prev, ...drafts]);
+      if (attachments.length) onSendFiles(attachments);
+    } finally {
+      if (mounted.current) setPreparing(count => count - 1);
     }
   };
 
-  const handleImageUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (file) {
-      try {
-        setPendingImage(await compressImageFile(file));
-        setImageError('');
-      } catch (err) {
-        setImageError('无法处理这张图片，可使用附件发送原文件。');
-      }
+  const handlePaste = (e: React.ClipboardEvent) => {
+    const files = Array.from(e.clipboardData.files);
+    if (files.length) {
+      e.preventDefault();
+      void addFiles(files);
     }
-    if (fileInputRef.current) fileInputRef.current.value = '';
   };
 
   return (
@@ -140,70 +162,26 @@ export const InputArea: React.FC<InputAreaProps> = ({ onSendMessage, onSendFiles
           </div>
         )}
 
-        {/* Pending Image Preview */}
-        {imageError && <p role="alert">{imageError}</p>}
-        {pendingImage && previewUrl && (
-            <div className="image-preview-wrapper animate-bounce-in">
-                <img src={previewUrl} alt="Preview" className="image-preview-img" />
-                <button 
-                  onClick={() => setPendingImage(null)}
-                  className="image-preview-close"
-                >
-                    <X size={12} />
-                </button>
-            </div>
-        )}
-
-        {/* Emoji Picker Popover */}
-        {showEmoji && (
-          <div 
-             ref={emojiPickerRef}
-             className="animate-fade-in" 
-             style={{ position: 'absolute', bottom: '70px', left: '0', zIndex: 40 }}
-          >
-            <EmojiPicker 
-                onSelect={(emoji) => { setText(prev => prev + emoji); textAreaRef.current?.focus(); }}
-                onClose={() => setShowEmoji(false)}
-            />
+        {images.length > 0 && <div className="composer-previews" aria-label="待发送图片">
+          {images.map(({id, file}) => <ImagePreview key={id} file={file}
+            remove={() => setImages(drafts => drafts.filter(draft => draft.id !== id))} />)}
+        </div>}
+        <div className="composer-row">
+          <div className="composer-emoji-anchor" ref={emojiAnchor}>
+            <button type="button" className="btn-icon composer-action" title="表情" aria-label="表情"
+              aria-expanded={showEmoji} onClick={() => setShowEmoji(open => !open)}><Smile size={22}/></button>
+            {showEmoji && <div className="composer-emoji-popover animate-fade-in">
+              <EmojiPicker onSelect={emoji => { setText(prev => prev + emoji); textAreaRef.current?.focus(); }}
+                onClose={() => setShowEmoji(false)} />
+            </div>}
           </div>
-        )}
-
-        <div className="flex gap-2 items-end">
-          <button 
-              ref={emojiButtonRef}
-              onClick={() => setShowEmoji(!showEmoji)} 
-              className="btn-icon"
-              title="表情"
-              style={{ padding: '10px' }}
-          >
-            <Smile size={24} />
-          </button>
-
-          <button 
-              onClick={() => fileInputRef.current?.click()} 
-              className="btn-icon"
-              title="图片"
-              style={{ padding: '10px' }}
-          >
-            <ImageIcon size={24} />
-          </button>
-          <input 
-              type="file" 
-              ref={fileInputRef} 
-              className="hidden" 
-              accept="image/*" 
-              onChange={handleImageUpload} 
-          />
-
-          {onSendFiles && <>
-            <button type="button" className="btn-icon" title="发送文件" aria-label="发送文件"
-              onClick={() => attachmentInput.current?.click()}><Paperclip size={21}/></button>
-            <input type="file" multiple className="hidden" ref={attachmentInput} onChange={e => {
-              const files = Array.from(e.currentTarget.files ?? []);
-              e.currentTarget.value = '';
-              if (files.length) onSendFiles(files);
-            }}/>
-          </>}
+          <button type="button" className="btn-icon composer-action" title="发送图片或文件" aria-label="发送图片或文件"
+            onClick={() => attachmentInput.current?.click()}><Paperclip size={22}/></button>
+          <input type="file" multiple hidden ref={attachmentInput} onChange={e => {
+            const files = Array.from(e.currentTarget.files ?? []);
+            e.currentTarget.value = '';
+            void addFiles(files);
+          }} />
 
           <div className="chat-textarea-container">
             <textarea
@@ -219,21 +197,9 @@ export const InputArea: React.FC<InputAreaProps> = ({ onSendMessage, onSendFiles
             />
           </div>
 
-          <button 
-              onClick={handleSend}
-              disabled={!text.trim() && !pendingImage}
-              className="btn-icon"
-              style={{ 
-                  backgroundColor: (!text.trim() && !pendingImage) ? 'transparent' : 'var(--accent)', 
-                  color: (!text.trim() && !pendingImage) ? 'var(--text-muted)' : '#202124', 
-                  borderRadius: '50%', 
-                  padding: '10px',
-                  transition: 'all 0.2s',
-                  cursor: (!text.trim() && !pendingImage) ? 'default' : 'pointer'
-              }}
-              title="发送"
-          >
-            <Send size={20} fill={(!text.trim() && !pendingImage) ? "none" : "currentColor"} />
+          <button type="button" className="btn-icon composer-action composer-send" title="发送" aria-label="发送"
+            disabled={!canSend} onClick={handleSend}>
+            <Send size={20} fill={canSend ? 'currentColor' : 'none'} />
           </button>
         </div>
       </div>

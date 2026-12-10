@@ -1,0 +1,58 @@
+.composer-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.composer-row .composer-action {
+  width: 40px;
+  height: 40px;
+  padding: 0;
+  flex: 0 0 40px;
+}
+
+.composer-row .chat-textarea-container {
+  min-width: 0;
+  min-height: 40px;
+}
+
+.composer-row .composer-send:enabled {
+  background: var(--accent);
+  color: #202124;
+}
+
+.composer-send:disabled { cursor: default; color: var(--text-muted); }
+
+.composer-emoji-anchor { position: relative; flex: none; }
+.composer-emoji-popover {
+  position: absolute;
+  z-index: 40;
+  bottom: calc(100% + 8px);
+  left: 0;
+  width: min(320px, calc(100vw - 32px));
+}
+
+.composer-emoji-popover .emoji-picker-container { height: min(300px, calc(100dvh - 96px)); }
+.composer-emoji-popover .emoji-grid-container { grid-template-columns: repeat(auto-fit, minmax(32px, 1fr)); }
+.composer-previews {
+  display: flex;
+  gap: 8px;
+  overflow-x: auto;
+}
+
+.composer-image { position: relative; flex: none; }
+.composer-image img { display: block; height: 80px; max-width: 120px; object-fit: contain; border-radius: 8px; }
+.composer-image button {
+  position: absolute;
+  top: 0;
+  right: 0;
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  background: var(--bg-main);
+  color: white;
+  border: 0;
+  border-radius: 50%;
+  cursor: pointer;
+}

@@ -27,7 +27,7 @@ export const EmojiPicker: React.FC<EmojiPickerProps> = ({ onSelect, onClose }) =
   };
 
   return (
-    <div className="emoji-picker-container" style={{ width: '320px', height: '300px' }}>
+    <div className="emoji-picker-container">
       {/* Categories with Scroll Buttons */}
       <div style={{ display: 'flex', alignItems: 'center', backgroundColor: 'var(--bg-input)', padding: '2px' }}>
          <button 

@@ -65,19 +65,26 @@ test('附件分块落盘，暂停、刷新双方并重新选择原文件后继�
   } finally { await Promise.all([a.context().close(),b.context().close()]); }
 });
 
-test('图片经二进制附件接收，可在消息气泡打开灯箱',async ({browser}) => {
+test('同一次选择可识别多张图片和普通附件，接收图片后可打开灯箱',async ({browser}) => {
   const {a,b}=await peers(browser);
   try {
-    await a.locator('input[type=file][accept="image/*"]').evaluate(async (input:HTMLInputElement) => {
+    await input(a).evaluate(async (input:HTMLInputElement) => {
       const canvas=document.createElement('canvas'); canvas.width=100; canvas.height=80;
       const context=canvas.getContext('2d')!; context.fillStyle='#37a48f'; context.fillRect(0,0,100,80);
       const blob=await new Promise<Blob>(resolve=>canvas.toBlob(b=>resolve(b!),'image/png'));
       const data=new DataTransfer(); data.items.add(new File([blob],'photo.png',{type:'image/png'}));
+      data.items.add(new File([blob],'second.PNG'));
+      data.items.add(new File(['notes'],'notes.txt',{type:'text/plain'}));
+      data.items.add(new File(['unreadable image'],'invalid.png',{type:'image/png'}));
       input.files=data.files; input.dispatchEvent(new Event('change',{bubbles:true}));
     });
-    await expect(a.getByAltText('Preview')).toBeVisible();
+    await expect(a.getByRole('img',{name:'photo.jpg',exact:true})).toBeVisible();
+    await expect(a.getByRole('img',{name:'second.jpg',exact:true})).toBeVisible();
+    for (const name of ['notes.txt','invalid.png']) await expect(card(b,name)).toBeVisible();
     await a.getByPlaceholder('发送消息...').fill('图片说明');
     await a.getByPlaceholder('发送消息...').press('Enter');
+    await expect(b.locator('.bubble').getByText('图片说明',{exact:true})).toHaveCount(1);
+    await expect(card(b,'second.jpg')).toBeVisible();
     await card(b,'photo.jpg').getByRole('button',{name:'接收',exact:true}).click();
     await expect(card(b,'photo.jpg').getByText('传输完成')).toBeVisible();
     const photo=b.getByRole('img',{name:'Content',exact:true});
@@ -142,6 +149,18 @@ test('360 与 390 像素视口可操作聊天工具栏、输入框和长文件�
   try {
     for (const {page,width,height} of devices) {
       await page.setViewportSize({width,height});
+      const emoji = page.getByRole('button',{name:'表情',exact:true});
+      await emoji.click();
+      const trigger = (await emoji.boundingBox())!;
+      const picker = page.locator('.emoji-picker-container');
+      const panel = (await picker.boundingBox())!;
+      expect(Math.abs(panel.x-trigger.x)).toBeLessThan(2);
+      expect(panel.y+panel.height).toBeLessThanOrEqual(trigger.y);
+      expect(panel.x+panel.width).toBeLessThanOrEqual(width);
+      await picker.getByRole('button',{name:'😀',exact:true}).click();
+      await expect(page.getByPlaceholder('发送消息...')).toHaveValue('😀');
+      await page.keyboard.press('Escape');
+      await expect(picker).toHaveCount(0);
       await page.getByTitle('连接诊断').click();
       await page.getByRole('dialog',{name:'连接诊断'}).getByRole('button',{name:'关闭'}).click();
       await page.getByTitle('视频通话').click();
@@ -152,15 +171,19 @@ test('360 与 390 像素视口可操作聊天工具栏、输入框和长文件�
     }
     const filename='long-filename-'.repeat(9)+'attachment.txt';
     const chooser=a.waitForEvent('filechooser');
-    await a.getByRole('button',{name:'发送文件',exact:true}).click();
+    await a.getByRole('button',{name:'发送图片或文件',exact:true}).click();
     await (await chooser).setFiles({name:filename,mimeType:'text/plain',buffer:Buffer.from('mobile transfer')});
     const receiveCard=card(b,filename);
     await receiveCard.getByRole('button',{name:'接收',exact:true}).click();
     await expect(receiveCard.getByRole('link',{name:'保存文件'})).toBeVisible();
     for (const {page,width,height} of devices) {
       const geometry=await page.evaluate(() => {
-        const controls=[...document.querySelectorAll<HTMLElement>('.chat-header button,.room-tools button,.input-area-content button,.input-area-content textarea,article button,article a')];
-        return {documentWidth:document.documentElement.scrollWidth,inputWidth:document.querySelector('textarea')!.getBoundingClientRect().width,
+        const controls=[...document.querySelectorAll<HTMLElement>('.chat-header button,.input-area-content button,.input-area-content textarea,article button,article a')];
+        const row=document.querySelector('.composer-row')!;
+        const centers=[...row.querySelectorAll('button,textarea')].map(control=>{
+          const box=control.getBoundingClientRect(); return box.y+box.height/2;
+        });
+        return {centerSpread:Math.max(...centers)-Math.min(...centers),documentWidth:document.documentElement.scrollWidth,inputWidth:document.querySelector('textarea')!.getBoundingClientRect().width,
           outside:controls.filter(el=>{
             const box=el.getBoundingClientRect();
             return box.width>0 && (box.x< -1 || box.right>innerWidth+1 || box.y< -1 || box.bottom>innerHeight+1);
@@ -168,6 +191,7 @@ test('360 与 390 像素视口可操作聊天工具栏、输入框和长文件�
       });
       expect(geometry,{message:width+'×'+height+' 控件几何边界'}).toMatchObject({documentWidth:width,outside:[]});
       expect(geometry.inputWidth).toBeGreaterThanOrEqual(80);
+      expect(geometry.centerSpread).toBeLessThan(1);
     }
   } finally { await Promise.all([a.context().close(),b.context().close()]); }
 });

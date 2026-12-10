@@ -1,4 +1,5 @@
 import test from 'node:test';
+import type { TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { selectedRoute, PeerManager, type PeerSnapshot } from '../services/peerManager.ts';
 
@@ -30,8 +31,11 @@ class FakeConnection {
   candidates: RTCIceCandidateInit[] = [];
   descriptions: RTCSessionDescriptionInit[] = [];
   closed = false;
+  restarts = 0;
+  channel = {readyState:'connecting',close() {},onopen:undefined as (()=>void) | undefined};
   close() { this.closed = true; }
-  createDataChannel() { return { readyState:'connecting', close() {} }; }
+  restartIce() { this.restarts++; }
+  createDataChannel() { return this.channel; }
   getSenders() { return []; }
   async setRemoteDescription(value: RTCSessionDescriptionInit) {
     this.descriptions.push(value);
@@ -44,6 +48,91 @@ class FakeConnection {
   }
   async addIceCandidate(value: RTCIceCandidateInit) { this.candidates.push(value); }
 }
+
+function timedPeer(t: TestContext, local: 'a' | 'b') {
+  let tick!: () => void;
+  let now = Date.now();
+  t.mock.method(Date,'now',() => now);
+  t.mock.method(globalThis,'setInterval',(fn:()=>void) => { tick=fn; return 0; });
+  const original = globalThis.RTCPeerConnection;
+  globalThis.RTCPeerConnection = FakeConnection as unknown as typeof RTCPeerConnection;
+  t.after(() => { globalThis.RTCPeerConnection = original; });
+  const wires: any[] = [];
+  const remote = local === 'a' ? 'b' : 'a';
+  let peer!: PeerSnapshot;
+  const manager = new PeerManager({roomId:'room',localId:local,sessionId:local,iceServers:[],
+    sendSignal:(_, wire) => { wires.push(wire); }, onPeers:peers => { [peer] = peers; }});
+  manager.observePeer(remote,remote);
+  t.after(() => manager.close());
+  const pc = manager.getConnection(remote) as unknown as FakeConnection;
+  return {pc,wires,snapshot:()=>peer,
+    advance(ms: number) { now += ms; tick(); },
+    async receive(type: string, payload: object) {
+      await manager.receiveSignal({protocolVersion:1,roomId:'room',fromClientId:remote,toClientId:local,
+        sessionId:remote,toSessionId:local,connectionId:'a.b.0',messageId:crypto.randomUUID(),
+        timestamp:now,expiresAt:now+30_000,type,payload});
+    }};
+}
+
+test('each advancing stage gets time to finish even when total negotiation outlasts the initial deadline', async t => {
+  const {pc,wires,advance,receive,snapshot} = timedPeer(t,'a');
+  advance(16_000);
+  await receive('status',{state:'ready'});
+  pc.onnegotiationneeded!();
+  await new Promise(resolve => setImmediate(resolve));
+  const offer = wires.find(w => w.type === 'offer');
+  advance(14_000);
+  await receive('answer',{negotiationId:offer.payload.negotiationId,sdp:'v=0\r\n'});
+  advance(20_000);
+  pc.iceConnectionState='checking'; pc.oniceconnectionstatechange!();
+  advance(20_000);
+  pc.iceConnectionState='connected'; pc.oniceconnectionstatechange!();
+  advance(20_000);
+  pc.connectionState='connected'; pc.oniceconnectionstatechange!();
+  advance(20_000);
+  assert.equal(pc.closed,false);
+  assert.equal(pc.restarts,0);
+  assert.equal(wires.filter(w=>w.type==='offer').length,1);
+  pc.channel.readyState='open'; pc.channel.onopen!();
+  assert.equal(snapshot().open,true);
+});
+
+test('repeated readiness cannot defer the watchdog; an unanswered offer is resent without losing late answers', async t => {
+  const {pc,wires,advance,receive,snapshot} = timedPeer(t,'a');
+  await receive('status',{state:'ready'});
+  pc.onnegotiationneeded!();
+  await new Promise(resolve => setImmediate(resolve));
+  advance(24_000);
+  await receive('status',{state:'ready'});
+  pc.onsignalingstatechange!();
+  advance(2_000);
+  await new Promise(resolve => setImmediate(resolve));
+  const offers = wires.filter(w=>w.type==='offer');
+  assert.equal(offers.length,2);
+  assert.equal(offers[0].payload.negotiationId,offers[1].payload.negotiationId);
+  assert.equal(offers[0].connectionId,offers[1].connectionId);
+  assert.match(snapshot().detail,/重新发送连接请求/);
+  await receive('answer',{negotiationId:offers[0].payload.negotiationId,sdp:'v=0\r\n'});
+  assert.equal(pc.signalingState,'stable');
+  assert.equal(pc.closed,false);
+});
+
+test('the answering peer does not reset a viable remote transport on its own timer and still fails on sustained silence', async t => {
+  const {pc,wires,advance,receive,snapshot} = timedPeer(t,'b');
+  await receive('offer',{negotiationId:'offer',sdp:'v=0\r\n'});
+  pc.iceConnectionState='checking'; pc.oniceconnectionstatechange!();
+  for (let i=0; i<4; i++) {
+    advance(24_000);
+    pc.oniceconnectionstatechange!();
+    await receive('status',{state:'hello'});
+    advance(2_000);
+    await new Promise(resolve=>setImmediate(resolve));
+  }
+  assert.equal(pc.closed,false);
+  assert.equal(wires.some(w=>w.type==='ice-restart' || w.payload.state==='reset'),false);
+  assert.equal(snapshot().state,'Failed');
+  assert.match(snapshot().detail,/没有可用的备用线路/);
+});
 
 test('each discovered room member gets a connection in a large mesh', t => {
   const previous = globalThis.RTCPeerConnection;
@@ -74,7 +163,7 @@ test('lost hello is retried on the same generation and a silent peer reaches a s
   manager.observePeer('b','two');
   const pc = manager.getConnection('b') as unknown as FakeConnection;
   await new Promise(resolve=>setImmediate(resolve));
-  assert.match(peer.detail,/信令握手/);
+  assert.match(peer.detail,/正在联系对方设备/);
   now += 3000; tick();
   await new Promise(resolve=>setImmediate(resolve));
   assert.deepEqual(sent.map(s=>[s.payload.state,s.connectionId]),[['hello','one.two.0'],['hello','one.two.0']]);
@@ -83,7 +172,7 @@ test('lost hello is retried on the same generation and a silent peer reaches a s
     await new Promise(resolve=>setImmediate(resolve));
   }
   assert.equal(peer.state,'Failed');
-  assert.match(peer.detail,/信令握手超时/);
+  assert.match(peer.detail,/联系对方超时/);
   pc.onsignalingstatechange!();
   pc.iceConnectionState = 'disconnected';
   pc.oniceconnectionstatechange!();
@@ -106,15 +195,16 @@ test('pending SDP, candidate checks and the SCTP channel have separate progress;
     sendSignal:(_,wire) => { sent.push(wire); }, onPeers:peers=>{ [peer] = peers; }});
   t.after(()=>manager.close());
   manager.observePeer('b','two');
-  const incoming = (epoch:number,type:string,payload:object) => ({
-    protocolVersion:1,roomId:'room',fromClientId:'b',toClientId:'a',sessionId:'two',toSessionId:'one',
-    connectionId:'one.two.'+epoch,messageId:crypto.randomUUID(),timestamp:Date.now(),expiresAt:Date.now()+30_000,type,payload
-  });
+  const incoming = (epoch:number,type:string,payload:object) => {
+    const now = Date.now();
+    return {protocolVersion:1,roomId:'room',fromClientId:'b',toClientId:'a',sessionId:'two',toSessionId:'one',
+      connectionId:'one.two.'+epoch,messageId:crypto.randomUUID(),timestamp:now,expiresAt:now+30_000,type,payload};
+  };
   await manager.receiveSignal(incoming(0,'status',{state:'ready'}));
   const initial = manager.getConnection('b') as unknown as FakeConnection;
   initial.onnegotiationneeded!();
   await new Promise(resolve=>setImmediate(resolve));
-  assert.match(peer.detail,/等待对方返回 SDP 应答/);
+  assert.match(peer.detail,/等待对方设备回应/);
   manager.retry('b');
   assert.equal(initial.closed,true);
   const next = manager.getConnection('b') as unknown as FakeConnection;
@@ -126,9 +216,9 @@ test('pending SDP, candidate checks and the SCTP channel have separate progress;
   assert.equal(offer.connectionId,'one.two.1');
   await manager.receiveSignal(incoming(1,'answer',{sdp:'v=0\r\n',negotiationId:offer.payload.negotiationId}));
   next.iceConnectionState='checking'; next.oniceconnectionstatechange!();
-  assert.match(peer.detail,/检查 ICE 候选/);
+  assert.match(peer.detail,/测试双方之间的线路/);
   next.iceConnectionState='completed'; next.oniceconnectionstatechange!();
-  assert.match(peer.detail,/等待数据通道打开/);
+  assert.match(peer.detail,/线路已接通|加密连接已建立/);
   assert.equal(peer.open,false);
 });
 
@@ -142,8 +232,9 @@ test('a leader that forgot the generation honors a reset from the same peer sess
   t.after(()=>manager.close());
   manager.observePeer('b','two');
   const first = manager.getConnection('b') as unknown as FakeConnection;
+  const now = Date.now();
   await manager.receiveSignal({protocolVersion:1, roomId:'room',fromClientId:'b',toClientId:'a',sessionId:'two',toSessionId:'one',
-    connectionId:'one.two.7',messageId:crypto.randomUUID(),timestamp:Date.now(),expiresAt:Date.now()+30000,type:'status',payload:{state:'reset'}});
+    connectionId:'one.two.7',messageId:crypto.randomUUID(),timestamp:now,expiresAt:now+30000,type:'status',payload:{state:'reset'}});
   await new Promise(resolve=>setImmediate(resolve));
   assert.equal(first.closed,true);
   assert.equal(sent.at(-1).connectionId,'one.two.8');
@@ -175,7 +266,9 @@ test('queues early ICE, ignores duplicate SDP and stale generations, releases ol
   await manager.receiveSignal({...offer, messageId: crypto.randomUUID()});
   assert.equal(pc.candidates.length, 1);
   assert.equal(pc.descriptions.length, 1);
-  assert.equal(sent.filter(v => v.type === 'answer').length, 1);
+  const answers = sent.filter(v => v.type === 'answer');
+  assert.equal(answers.length, 2);
+  assert.deepEqual(answers[0].payload,answers[1].payload);
   // An MQTT last-will or heartbeat timeout can be followed by the very same tab session.
   manager.removePeer('alice', 'a');
   manager.observePeer('alice', 'a');
@@ -217,7 +310,7 @@ test('browser-rejected ICE configurations produce an actionable failure and rele
   manager.observePeer('b','two');
   assert.equal(snapshot[0]?.state, 'Failed');
   assert.equal(snapshot[0]?.open, false);
-  assert.match(snapshot[0]?.detail, /STUN\/TURN/);
+  assert.match(snapshot[0]?.detail, /无法初始化 WebRTC/);
   manager.removePeer('b','two');
   assert.deepEqual(snapshot, []);
 });
@@ -229,7 +322,6 @@ test('updating ICE restarts existing PCs in place, retries construction failures
   let rejectCreation = true;
   class ConfigConnection extends FakeConnection {
     config: RTCConfiguration;
-    restarts = 0;
     rejectSetting = false;
     constructor(config: RTCConfiguration) {
       super();
@@ -241,7 +333,6 @@ test('updating ICE restarts existing PCs in place, retries construction failures
       if (this.rejectSetting && config.iceServers !== applied) throw new TypeError('rejected settings');
       this.config = config;
     }
-    restartIce() { this.restarts++; }
   }
   globalThis.RTCPeerConnection = ConfigConnection as unknown as typeof RTCPeerConnection;
   t.after(() => { globalThis.RTCPeerConnection = previous; });

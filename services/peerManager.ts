@@ -41,12 +41,13 @@ interface Peer {
   inbound: Promise<void>;
   outbound: Promise<void>;
   candidates: RTCIceCandidateInit[];
-  ignoredFragments: Set<string>;
   seen: Map<string, number>;
   offers: Set<string>;
   localOffer?: string;
+  answeredOffer?: string;
   makingOffer: boolean;
   deadline: number;
+  furthestStage: Stage;
   attempts: number;
   candidateError?: number;
   pendingSends: number;
@@ -57,7 +58,19 @@ const MAX_FRAME = 64 * 1024;
 const BUFFER_LIMIT = 512 * 1024;
 const CONNECT_TIMEOUT = 25_000;
 const MAX_RETRIES = 3;
-const WAIT_FOR_PEER = '等待对方确认信令握手';
+const WAIT_FOR_PEER = '正在联系对方设备';
+
+enum Stage { Handshake, PrepareOffer, AwaitAnswer, Candidates, Checking, IceConnected, TransportConnected }
+
+function negotiationStage(p: Peer): Stage {
+  const pc = p.pc;
+  if (!p.ready) return Stage.Handshake;
+  if (pc.signalingState === 'have-local-offer' || pc.signalingState === 'have-remote-offer') return Stage.AwaitAnswer;
+  if (pc.connectionState === 'connected') return Stage.TransportConnected;
+  if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') return Stage.IceConnected;
+  if (pc.iceConnectionState === 'checking') return Stage.Checking;
+  return pc.remoteDescription ? Stage.Candidates : Stage.PrepareOffer;
+}
 
 function family(address: unknown) {
   if (typeof address !== 'string') return 0;
@@ -144,7 +157,7 @@ export class PeerManager {
   private changed() {
     const snapshots = [...this.peers.values()].map(p => ({ ...p.snapshot }));
     for (const id of this.creationFailures.keys()) snapshots.push({
-      id, state: 'Failed', protocol: '', open: false, detail: '浏览器无法创建连接，请检查 WebRTC 支持和 STUN/TURN 地址、端口及凭据'
+      id, state: 'Failed', protocol: '', open: false, detail: '浏览器无法初始化 WebRTC 或使用当前连接服务'
     });
     this.options.onPeers?.(snapshots);
   }
@@ -217,10 +230,10 @@ export class PeerManager {
     }
     const p: Peer = {
       id, session, epoch, attempts, pc, connectionId: this.prefix(id, session) + epoch,
-      snapshot: { id, state: 'Connecting', detail: WAIT_FOR_PEER, protocol: '', open: false },
+      snapshot: { id, state: 'Connecting', detail: attempts ? `第 ${attempts} 次重试 · ${WAIT_FOR_PEER}` : WAIT_FOR_PEER, protocol: '', open: false },
       ready: false, open: false, makingOffer: false, readingStats: false, awaitingGeneration: false,
-      inbound: Promise.resolve(), outbound: Promise.resolve(), candidates: [], ignoredFragments: new Set(),
-      seen: new Map(), offers: new Set(), deadline: Date.now() + CONNECT_TIMEOUT, pendingSends: 0
+      inbound: Promise.resolve(), outbound: Promise.resolve(), candidates: [],
+      seen: new Map(), offers: new Set(), deadline: Date.now() + CONNECT_TIMEOUT, furthestStage: Stage.Handshake, pendingSends: 0
     };
     this.peers.set(id, p);
     pc.onicecandidate = event => {
@@ -257,27 +270,34 @@ export class PeerManager {
     if (!detail) {
       if (['failed','disconnected','closed'].includes(pc.connectionState) ||
           ['failed','disconnected','closed'].includes(pc.iceConnectionState)) return;
-      if (!p.ready) detail = WAIT_FOR_PEER;
-      else if (pc.signalingState === 'have-local-offer') detail = '等待对方返回 SDP 应答';
-      else if (pc.signalingState === 'have-remote-offer') detail = '正在生成 SDP 应答';
-      else if (!pc.remoteDescription) detail = this.leader(p.id) ? '正在准备 SDP 提议' : '等待对方发送 SDP 提议';
-      else if (['connected','completed'].includes(pc.iceConnectionState) || pc.connectionState === 'connected')
-        detail = 'ICE 路径已建立，等待数据通道打开';
-      else if (pc.iceConnectionState === 'checking') detail = '正在检查 ICE 候选路径';
-      else if (pc.iceGatheringState === 'gathering') detail = '正在收集 ICE 候选地址';
-      else detail = '已交换 SDP，等待可用 ICE 候选路径';
+      const stage = negotiationStage(p);
+      // A new stage gets its own time budget. Repeated signals and fluctuating ICE states cannot extend it indefinitely.
+      if (stage > p.furthestStage) {
+        p.furthestStage = stage;
+        p.deadline = Date.now() + CONNECT_TIMEOUT;
+      }
+      switch (stage) {
+        case Stage.Handshake: detail = WAIT_FOR_PEER; break;
+        case Stage.PrepareOffer: detail = this.leader(p.id) ? '正在向对方发起连接' : '等待对方发起连接'; break;
+        case Stage.AwaitAnswer: detail = pc.signalingState === 'have-local-offer' ? '等待对方设备回应' : '正在回应对方的连接请求'; break;
+        case Stage.Candidates: detail = pc.iceGatheringState === 'gathering' ? '正在寻找可用线路' : '已联系到对方，正在寻找线路'; break;
+        case Stage.Checking: detail = '正在测试双方之间的线路'; break;
+        case Stage.IceConnected: detail = '线路已接通，正在建立加密连接'; break;
+        case Stage.TransportConnected: detail = '加密连接已建立，正在打开聊天通道'; break;
+      }
     }
     this.status(p, 'Connecting', p.attempts ? `第 ${p.attempts} 次重试 · ${detail}` : detail);
   }
 
   private failureDetail(p: Peer) {
-    if (!p.ready) return '信令握手超时，请确认对方仍在房间且双方已连上 Broker';
-    if (!p.pc.remoteDescription) return p.pc.signalingState === 'have-local-offer'
-      ? '未收到对方的 SDP 应答，请检查双方信令连接后重试' : '未完成 SDP 交换，请检查双方信令连接后重试';
+    if (!p.ready) return '联系对方超时，请确认对方仍在房间';
+    if (p.pc.signalingState === 'have-local-offer') return '对方设备没有回应连接请求，请重试';
+    if (!p.pc.remoteDescription) return '双方还未完成连接信息交换，请重试';
     if (['connected','completed'].includes(p.pc.iceConnectionState))
-      return 'ICE 路径已建立，但数据通道未能打开，请重新连接';
+      return '线路已接通，但聊天通道未能打开，请重试';
     const error = p.candidateError ? '（ICE ' + p.candidateError + '）' : '';
-    return '未能建立可用网络路径' + error + '，请检查网络、STUN 或配置可用的 TURN';
+    const relay = this.options.iceServers.some(server => [server.urls].flat().some(url => /^turns?:/i.test(url)));
+    return (relay ? '已联系到对方，但当前网络没有接通直连或备用线路' : '已联系到对方，但无法直连，当前没有可用的备用线路') + error;
   }
   private markUp(p: Peer) {
     if (!this.current(p) || p.open) return;
@@ -404,11 +424,14 @@ export class PeerManager {
         const id = data.negotiationId as string;
         const sdp = data.sdp as string;
         if (signal.type === 'offer') {
-          if (p.offers.has(id)) return;
+          if (p.offers.has(id)) {
+            if (p.answeredOffer === id && pc.signalingState === 'stable' && pc.localDescription?.type === 'answer')
+              this.emit(p, 'answer', { negotiationId: id, sdp: pc.localDescription.sdp });
+            return;
+          }
           p.offers.add(id);
           if (p.offers.size > 128) p.offers.delete(p.offers.values().next().value!);
           if (this.leader(p.id) && (p.makingOffer || pc.signalingState !== 'stable')) {
-            for (const value of fragments(sdp)) p.ignoredFragments.add(value);
             return;
           }
           // setRemoteDescription(offer) performs implicit rollback for the polite peer.
@@ -417,40 +440,43 @@ export class PeerManager {
         await pc.setRemoteDescription({ type: signal.type, sdp });
         if (!this.current(p)) return;
         p.ready = true;
-        for (const value of fragments(sdp)) p.ignoredFragments.delete(value);
         await this.flushCandidates(p);
         if (signal.type === 'offer') {
           await pc.setLocalDescription();
-          if (pc.localDescription && this.current(p)) this.emit(p, 'answer', { negotiationId: id, sdp: pc.localDescription.sdp });
+          if (pc.localDescription && this.current(p)) {
+            p.answeredOffer = id;
+            this.emit(p, 'answer', { negotiationId: id, sdp: pc.localDescription.sdp });
+          }
         } else { p.localOffer = undefined; }
         this.progress(p);
         return;
       }
-      case 'candidate': {
-        const candidate = data as RTCIceCandidateInit;
-        if (candidate.usernameFragment && p.ignoredFragments.has(candidate.usernameFragment)) return;
-        if (p.candidates.length < 128) p.candidates.push(candidate);
-        await this.flushCandidates(p);
+      case 'candidate':
+        await this.receiveCandidate(p, data as RTCIceCandidateInit);
         return;
-      }
       case 'ice-restart':
         if (this.leader(p.id)) pc.restartIce();
         return;
     }
   }
 
-  private async flushCandidates(p: Peer) {
+  private async receiveCandidate(p: Peer, candidate: RTCIceCandidateInit) {
     const remote = p.pc.remoteDescription;
-    if (!remote) return;
-    const current = fragments(remote.sdp);
+    // Offers can collide while sharing ICE credentials. Only accepted SDP determines
+    // which generation is usable; a rolled-back offer can share its ufrag with an answer.
+    if (!remote || (candidate.usernameFragment && !fragments(remote.sdp).has(candidate.usernameFragment))) {
+      if (p.candidates.length >= 128) p.candidates.shift();
+      p.candidates.push(candidate);
+      return;
+    }
+    try { await p.pc.addIceCandidate(candidate); } catch { /* An invalid or superseded candidate cannot invalidate its SDP. */ }
+  }
+
+  private async flushCandidates(p: Peer) {
     const pending = p.candidates.splice(0);
     for (const candidate of pending) {
       if (!this.current(p)) return;
-      if (candidate.usernameFragment && !current.has(candidate.usernameFragment)) {
-        if (!p.ignoredFragments.has(candidate.usernameFragment)) p.candidates.push(candidate);
-        continue;
-      }
-      try { await p.pc.addIceCandidate(candidate); } catch { /* An invalid or superseded candidate cannot invalidate its SDP. */ }
+      await this.receiveCandidate(p, candidate);
     }
   }
 
@@ -475,7 +501,7 @@ export class PeerManager {
       else if (!p.ready && Number.isFinite(p.deadline)) this.handshake(p);
     }
   }
-  private recover(p: Peer) {
+  private recover(p: Peer, manual = false) {
     if (p.attempts >= MAX_RETRIES) {
       p.deadline = Infinity;
       this.status(p, 'Failed', this.failureDetail(p));
@@ -483,16 +509,35 @@ export class PeerManager {
     }
     p.attempts++;
     p.deadline = Date.now() + CONNECT_TIMEOUT;
-    this.progress(p, '正在重新协商连接');
     if (!p.ready) {
+      this.progress(p, WAIT_FOR_PEER);
+      this.handshake(p);
+      return;
+    }
+    if (!manual && p.attempts === 1 && p.localOffer && p.pc.signalingState === 'have-local-offer' && p.pc.localDescription) {
+      this.emit(p, 'offer', { negotiationId: p.localOffer, sdp: p.pc.localDescription.sdp });
+      this.progress(p, '已重新发送连接请求，等待对方回应');
+      return;
+    }
+    // Only the leader drives automatic repair while the transport is still viable.
+    // An earlier timeout on the answering side must not tear down the leader's newer checks.
+    if (!manual && !this.leader(p.id) && p.channel?.readyState !== 'closed' &&
+        !['failed','closed','disconnected'].includes(p.pc.connectionState) &&
+        !['failed','closed','disconnected'].includes(p.pc.iceConnectionState)) {
+      this.progress(p);
       this.handshake(p);
       return;
     }
     if (p.attempts === 1 && p.pc.signalingState === 'stable' && p.pc.remoteDescription && p.channel?.readyState !== 'closed') {
+      this.progress(p, '正在重新测试可用线路');
+      p.furthestStage = Stage.Handshake;
       if (this.leader(p.id)) p.pc.restartIce();
       else this.emit(p, 'ice-restart', {});
     } else if (this.leader(p.id)) this.rebuild(p);
-    else this.emit(p, 'status', { state: 'reset' });
+    else {
+      this.progress(p, '等待对方重建连接');
+      this.emit(p, 'status', { state: 'reset' });
+    }
   }
   private rebuild(p: Peer, epoch = p.epoch + 1) {
     this.dispose(p);
@@ -500,7 +545,7 @@ export class PeerManager {
     if (next) this.emit(next, 'status', { state: 'hello' });
   }
 
-  updateIceServers(servers: RTCIceServer[]): void {
+  updateIceServers(servers: RTCIceServer[], restartOpen = true): void {
     if (this.closed) throw new Error('房间已关闭');
     const previous = new Map<RTCPeerConnection, RTCConfiguration>();
     try {
@@ -519,13 +564,16 @@ export class PeerManager {
     }
     this.options = { ...this.options, iceServers: servers };
     for (const p of this.peers.values()) {
+      if (p.open && !restartOpen) continue;
       if (!p.open) {
         p.attempts = 0;
+        p.furthestStage = Stage.Handshake;
         p.deadline = Date.now() + CONNECT_TIMEOUT;
         this.status(p, 'Connecting', '正在使用新的 ICE 配置连接');
         if (!p.ready) this.handshake(p);
       }
-      p.pc.restartIce();
+      if (this.leader(p.id)) p.pc.restartIce();
+      else this.emit(p, 'ice-restart', {});
     }
     for (const id of [...this.creationFailures.keys()]) this.retry(id);
   }
@@ -540,7 +588,7 @@ export class PeerManager {
     const p = this.peers.get(id);
     if (p && !p.open) {
       p.attempts = 0;
-      this.recover(p);
+      this.recover(p, true);
     }
   }
   getConnection(id: string) { return this.peers.get(id)?.pc; }
